@@ -1,4 +1,5 @@
 ---
+# Executa UMA pasta por chamada WinRM; ReadAllText da v2 + masking da v1.10.4.
 - name: Calcular orçamento restante do servidor
   ansible.builtin.set_fact:
     csd_remaining_seconds: "{{ (csd_max_duration_seconds | int) - ((now(utc=true).timestamp() | int) - (csd_host_started_epoch | int)) }}"
@@ -8,7 +9,7 @@
 - name: Registrar pasta não varrida ao atingir limite do servidor
   ansible.builtin.set_fact:
     csd_acc_truncated: true
-    csd_acc_failed_paths: "{{ csd_acc_failed_paths + [csd_chunk.path ~ ' (não varrida: limite global)'] }}"
+    csd_acc_failed_paths: "{{ csd_acc_failed_paths + [csd_chunk.path ~ ' (não varrida: ' ~ ('limite de tempo' if (csd_remaining_seconds | int) <= 5 else 'limite de arquivos' if (csd_remaining_files | int) <= 0 else 'limite de ocorrências') ~ ')'] }}"
   when: (csd_remaining_seconds | int) <= 5 or (csd_remaining_files | int) <= 0 or (csd_remaining_matches | int) <= 0
   no_log: true
 
@@ -39,101 +40,89 @@
         script: |
           [CmdletBinding()]
           param(
-            [string]$RootPath,
-            [string]$Recurse = 'true',
-            [string[]]$Extensions,
-            [string[]]$ExcludedDirectoryNames,
-            [string[]]$ExcludedPathSuffixes,
-            [string[]]$ExcludedFilePatterns,
-            [int]$MaxFileMB,
-            [int]$MaxFiles,
-            [int]$MaxMatches,
-            [int]$MaxSeconds,
-            [int]$MaxContentChars,
-            [int]$ContextLines = 5,
-            [string]$SearchFilter = ''
+              [string]$HostLabel = $env:COMPUTERNAME,
+              [string]$RootPath,
+              [string]$Recurse = 'true',
+              [string[]]$Extensions,
+              [string[]]$ExcludedDirectoryNames,
+              [string[]]$ExcludedPathSuffixes,
+              [string[]]$ExcludedFilePatterns,
+              [int]$MaxFileMB,
+              [int]$MaxFiles,
+              [int]$MaxMatches,
+              [int]$MaxSeconds,
+              [int]$MaxContentChars,
+              [int]$ContextLines = 5,
+              [string]$SearchFilter = ''
           )
+
           $Ansible.Changed = $false
-          $started = [DateTime]::UtcNow
-          $deadline = $started.AddSeconds($MaxSeconds)
-          $findings = New-Object 'System.Collections.Generic.List[object]'
-          $errors = New-Object 'System.Collections.Generic.List[string]'
-          $roots = New-Object 'System.Collections.Generic.List[string]'
-          $filesScanned = 0
-          $filesIgnoredSize = 0
-          $truncated = $false
-          $searchTerm = if ($null -eq $SearchFilter) { '' } else { $SearchFilter.Trim() }
-          $filterActive = $searchTerm.Length -gt 0
-          # Para conexões multilinha, associa parâmetros próximos ao termo buscado.
-          # Evita retornar o restante do arquivo quando há conexões diferentes nele.
-          $contextLines = $ContextLines
+          $started  = [DateTime]::UtcNow
+          $deadline = $started.AddSeconds([Math]::Max(10, $MaxSeconds))
           $doRecurse = $Recurse -match '^(true|1|yes)$'
-
-          function Add-DiscoveredFinding([object]$finding) {
-            if ($script:findings.Count -ge $MaxMatches) {
-              $script:truncated = $true
-              return
-            }
-            [void]$script:findings.Add($finding)
-            if ($script:findings.Count -ge $MaxMatches) { $script:truncated = $true }
-          }
-
-          function Add-ScanError([string]$kind) {
-            if ($errors.Count -lt 20) { [void]$errors.Add($kind) }
-            $script:errorCounter++
-          }
-          $script:errorCounter = 0
-          $extensionsSet = @{}
-          foreach ($extension in $Extensions) { $extensionsSet[$extension.ToLowerInvariant()] = $true }
-          $skipDirectories = @{}
-          foreach ($name in $ExcludedDirectoryNames) { $skipDirectories[$name.ToLowerInvariant()] = $true }
-          $skipFilePatterns = New-Object 'System.Collections.Generic.List[System.Management.Automation.WildcardPattern]'
-          foreach ($pat in $ExcludedFilePatterns) {
-            if ($pat) { [void]$skipFilePatterns.Add([System.Management.Automation.WildcardPattern]::new($pat, [System.Management.Automation.WildcardOptions]::IgnoreCase)) }
-          }
-          $skipPathSuffixes = @($ExcludedPathSuffixes | Where-Object { $_ } | ForEach-Object { $_.Trim().TrimEnd('\') })
+          $findings = New-Object 'System.Collections.Generic.List[object]'
+          $errors   = New-Object 'System.Collections.Generic.List[string]'
+          $errorsCount      = 0
+          $filesScanned     = 0
+          $filesIgnoredSize = 0
+          $truncated        = $false
+          $searchTerm   = if ($null -eq $SearchFilter) { '' } else { $SearchFilter.Trim() }
+          $filterActive = $searchTerm.Length -gt 0
+          $maxBytes     = [int64]$MaxFileMB * 1MB
+          $readEncoding = [System.Text.Encoding]::Default
           $oic = [System.StringComparison]::OrdinalIgnoreCase
 
-          $signalRegex = '(?i)(connection\s*strings?|connectionname|data\s*source|initial\s+catalog|server[\"'']?\s*\)?\s*[:=]|database[\"'']?\s*\)?\s*[:=]|host[\"'']?\s*\)?\s*[:=]|hostname[\"'']?\s*\)?\s*[:=]|port[\"'']?\s*\)?\s*[:=]|user\s*id\s*[:=]|uid\s*[:=]|password\s*[:=]|pwd\s*[:=]|service_name|\bsid\s*[:=]|provider\s*[:=]|driver\s*[:=]|\bdsn\s*[:=]|jdbc:|odbc:|oledb:|postgresql:|mysql:|oracle:|sqlserver:|trusted_connection|integrated\s*security|tns_admin|oracle_home)'
-          # Regex compilada por pasta: evita recompilar a cada linha dos arquivos.
-          $signalRx = [regex]::new($signalRegex, [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled, CultureInvariant')
-          $lineSplitRx = [regex]::new('\r\n|\n|\r', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-          # Chaves com valores sensíveis. UID / User ID não são senhas e permanecem visíveis.
-          $secretKeyPattern = '(?:password|passwd|pwd|pass|client[_-]?secret|api[_-]?key|access[_-]?key|private[_-]?key|secret|token|credential)'
-          # Aceita nomes qualificados como database_password, spring.datasource.password e db-password.
-          $secretFieldPattern = '(?:(?:[a-z0-9_-]+[._-])*)' + $secretKeyPattern
-
-
-          function Find-SafeValue([string]$text, [string]$keyPattern) {
-            $m = [regex]::Match($text, '(?i)(?:^|[;\s,({"''])(?:' + $keyPattern + ')["''\)]?\s*[=:]\s*["'']?(?<v>[^;\s,"''}\]\)]{1,120})')
-            if ($m.Success) {
-              $val = $m.Groups['v'].Value
-              if ($val -match '^[a-zA-Z0-9_.:/\\-]{1,120}$') { return $val }
-            }
-            return ''
+          function Add-ScanError([string]$msg) {
+              $script:errorsCount++
+              if ($script:errors.Count -lt 20) { $script:errors.Add($msg) }
           }
+
+          $cmp     = [System.StringComparer]::OrdinalIgnoreCase
+          $extSet  = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList @(,$cmp)
+          $dirSkip = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList @(,$cmp)
+          foreach ($e in $Extensions) {
+              if ([string]::IsNullOrWhiteSpace($e)) { continue }
+              $x = $e.Trim().TrimStart('*'); if (-not $x.StartsWith('.')) { $x = '.' + $x }
+              [void]$extSet.Add($x)
+          }
+          foreach ($d in $ExcludedDirectoryNames) { if ($d) { [void]$dirSkip.Add($d.Trim()) } }
+          $pathSuffixes = @($ExcludedPathSuffixes | Where-Object { $_ } | ForEach-Object { $_.Trim().TrimEnd('\') })
+          $filePatterns = @()
+          foreach ($p in $ExcludedFilePatterns) {
+              if ($p) { $filePatterns += New-Object System.Management.Automation.WildcardPattern -ArgumentList $p, ([System.Management.Automation.WildcardOptions]::IgnoreCase) }
+          }
+
+          $rxOpt = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled, CultureInvariant'
+          $skipRx    = New-Object System.Text.RegularExpressions.Regex -ArgumentList '^\s*$|^\s*<!--|^\s*//|^\s*#|^\s*\*|xmlns=|xsi:|version=|encoding=', $rxOpt
+          $splitRx   = New-Object System.Text.RegularExpressions.Regex -ArgumentList '\r\n|\n|\r'
+
+          $typeRules = @(
+              @{ T = 'ORACLE';     R = (New-Object System.Text.RegularExpressions.Regex -ArgumentList 'oracle|\btns|service_name|\(\s*description\s*=|\bsid\s*=', $rxOpt) },
+              @{ T = 'POSTGRESQL'; R = (New-Object System.Text.RegularExpressions.Regex -ArgumentList 'postgres|npgsql', $rxOpt) },
+              @{ T = 'MYSQL';      R = (New-Object System.Text.RegularExpressions.Regex -ArgumentList 'mysql|mariadb', $rxOpt) },
+              @{ T = 'SQLSERVER';  R = (New-Object System.Text.RegularExpressions.Regex -ArgumentList 'sqlserver|sqlclient|mssql|initial\s+catalog|data\s+source\s*=|integrated\s+security', $rxOpt) },
+              @{ T = 'ODBC';       R = (New-Object System.Text.RegularExpressions.Regex -ArgumentList 'odbc|\bdsn\s*=', $rxOpt) },
+              @{ T = 'OLEDB';      R = (New-Object System.Text.RegularExpressions.Regex -ArgumentList 'oledb|provider\s*=', $rxOpt) }
+          )
+          $targetRx = New-Object System.Text.RegularExpressions.Regex -ArgumentList '(?:\(\s*host\s*=\s*|\b(?:data\s+source|server|host|address|addr)\s*=\s*|@(?://)?)([A-Za-z0-9._-]+)', $rxOpt
+          $dbNameRx = New-Object System.Text.RegularExpressions.Regex -ArgumentList '\b(?:initial\s+catalog|database|dbname|service_name)\s*=\s*([^;,"''\s<>()]+)', $rxOpt
+          $portRx   = New-Object System.Text.RegularExpressions.Regex -ArgumentList '(?:\bport\s*=\s*|(?<![\w.:-])[A-Za-z][A-Za-z0-9._-]*:)(\d{2,5})\b', $rxOpt
 
           function Get-ConnectionMeta([string]$text) {
-            $dbtype = 'INDEFINIDO'
-            if ($text -match '(?i)(postgresql:|\bpostgres\b|\bpgsql\b)') { $dbtype = 'POSTGRESQL' }
-            elseif ($text -match '(?i)(jdbc:oracle:|oracle:|service_name|tns_admin|oracle_home|\bsid\s*=)') { $dbtype = 'ORACLE' }
-            elseif ($text -match '(?i)(mysql:|\bmariadb\b)') { $dbtype = 'MYSQL' }
-            elseif ($text -match '(?i)(sqlserver:|initial\s+catalog|trusted_connection|integrated\s*security|\bmssql\b)') { $dbtype = 'SQLSERVER' }
-            elseif ($text -match '(?i)(odbc:|\bdsn\s*=)') { $dbtype = 'ODBC' }
-            elseif ($text -match '(?i)(oledb:|\bprovider\s*=)') { $dbtype = 'OLEDB' }
-            $server = Find-SafeValue $text '(?:server|data\s*source|host|hostname)'
-            if (-not $server) {
-              $url = [regex]::Match($text, '(?i)(?:jdbc:)?(?:postgresql|mysql|mariadb|sqlserver)://(?:[^/\s@]+@)?(?<v>[a-zA-Z0-9_.-]{1,120})(?::\d+)?(?:[/;?]|\s|$)')
-              if ($url.Success) { $server = $url.Groups['v'].Value }
-            }
-            if (-not $server) {
-              $oracle = [regex]::Match($text, '(?i)@(?://)?(?<v>[a-zA-Z0-9_.-]{1,120})(?::\d+)?(?:[/):]|$)')
-              if ($oracle.Success) { $server = $oracle.Groups['v'].Value }
-            }
-            $database = Find-SafeValue $text '(?:database|initial\s+catalog|service_name)'
-            $port = Find-SafeValue $text 'port'
-            return @{ database_type = $dbtype; destination = $server; database = $database; port = $port }
+              $type = 'INDEFINIDO'
+              foreach ($rule in $typeRules) { if ($rule.R.IsMatch($text)) { $type = $rule.T; break } }
+              $t = $targetRx.Match($text); $d = $dbNameRx.Match($text); $p = $portRx.Match($text)
+              return @{
+                  db_type  = $type
+                  target   = $(if ($t.Success) { $t.Groups[1].Value } else { '' })
+                  database = $(if ($d.Success) { $d.Groups[1].Value } else { '' })
+                  port     = $(if ($p.Success) { $p.Groups[1].Value } else { '' })
+              }
           }
+
+          # Chaves sensíveis e nomes qualificados (database_password, db-password).
+          $secretKeyPattern = '(?:password|passwd|pwd|pass|client[_-]?secret|api[_-]?key|access[_-]?key|private[_-]?key|secret|token|credential)'
+          $secretFieldPattern = '(?:(?:[a-z0-9_-]+[._-])*)' + $secretKeyPattern
 
           function Replace-SecretValue([string]$current, [string]$pattern) {
             # Substitui exclusivamente o grupo value, mantendo prefixo/sufixo originais.
@@ -169,6 +158,26 @@
             $oracleCreds = '(?i)(?<prefix>(?:(?:jdbc:oracle:thin:)|(?:user\s*id|uid|username)\s*[:=]\s*)[a-z0-9_.-]+/)(?<value>[^@\s;,<>]+)(?<suffix>@)'
             $safe = Replace-SecretValue $safe $oracleCreds
 
+            # 6) Oracle legado: User ID=usuario/senha; ou User ID=usuario/senha,
+            # Também cobre UID/Username com ou sem @servico, sem esconder o usuário.
+            # A v3.0 só tratava o formato com @, deixando senhas reais expostas.
+            $oracleUserDelimited = '(?i)(?<prefix>(?<![\w.-])(?:user\s*id|uid|username)\s*[:=]\s*["'']?[a-z0-9_.-]+/)(?<value>[^@\s;,<>"'']+)(?<suffix>(?=[@;,\s)"'']|$))'
+            $safe = Replace-SecretValue $safe $oracleUserDelimited
+
+            # 7) Alguns ASP legados armazenam "usuario/senha" em uma string Oracle
+            # precedida por Provider=MSDAORA/OraOLEDB ou jdbc:oracle. Restrito a
+            # esse contexto para não transformar caminhos ou URLs em falsos segredos.
+            if ($safe -match '(?i)(?:\b(?:msdaora|oraoledb)\b|jdbc:oracle:|(?:provider|data\s*source)\s*[:=][^;]*oracle)') {
+              $oraclePair = '(?i)(?<prefix>(?<![\w.:-])[a-z0-9_.-]{2,80}/)(?<value>[a-z0-9_#@$%*!.-]{1,120})(?<suffix>(?=[@;,\s)"'']|$))'
+              $safe = Replace-SecretValue $safe $oraclePair
+            }
+
+            # Se ainda houver User ID=usuario/senha em formato desconhecido,
+            # melhor suprimir a linha que permitir exportar a senha sem proteção.
+            if ([regex]::IsMatch($safe, '(?i)(?<![\w.-])(?:user\s*id|uid|username)\s*[:=]\s*["'']?[a-z0-9_.-]+/(?!\*\*\*SENHA_OCULTA\*\*\*)[^\s;,<>"'']+')) {
+              return '***CONTEUDO_SENSIVEL_OCULTADO***'
+            }
+
             # Fallback conservador quando há senha em formato não reconhecido.
             # Não publica o valor em claro por causa de uma estrutura inesperada.
             $remainingSecret = '(?i)(?<![\w.-])' + $secretFieldPattern + '(?![\w.-])["'']?\s*[:=]\s*(?!["'']?\*\*\*SENHA_OCULTA\*\*\*)(?:["''][^"'']+|[^;,<>}\]\s]+)'
@@ -183,133 +192,135 @@
           }
 
 
-          if (-not [System.IO.Directory]::Exists($RootPath)) {
-            Add-ScanError ('Diretório inexistente ou inacessível: ' + $RootPath)
-          } else {
-            [void]$roots.Add($RootPath)
-          }
-          $maxBytes = [int64]$MaxFileMB * 1048576
-          $stack = New-Object 'System.Collections.Generic.Stack[string]'
-          foreach ($root in $roots) { $stack.Push($root) }
-          while ($stack.Count -gt 0) {
-            if ([DateTime]::UtcNow -gt $deadline) { $truncated = $true; break }
-            if ($filesScanned -ge $MaxFiles -or $findings.Count -ge $MaxMatches) { $truncated = $true; break }
-            $current = $stack.Pop()
-            try { $entries = [System.IO.Directory]::EnumerateFileSystemEntries($current) }
-            catch { Add-ScanError ('Diretório inacessível: ' + $current); continue }
-            try {
-              foreach ($entry in $entries) {
-                if ([DateTime]::UtcNow -gt $deadline -or $filesScanned -ge $MaxFiles -or $findings.Count -ge $MaxMatches) { $truncated = $true; break }
-                try {
-                  $attr = [System.IO.File]::GetAttributes($entry)
-                  if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                  $filename = [System.IO.Path]::GetFileName($entry)
-                  if (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) {
-                    if (-not $doRecurse) { continue }
-                    if ($skipDirectories.ContainsKey($filename.ToLowerInvariant())) { continue }
-                    $skipPath = $false
-                    foreach ($suffix in $skipPathSuffixes) {
-                      if ($entry.TrimEnd('\').EndsWith($suffix, $oic)) { $skipPath = $true; break }
-                    }
-                    if (-not $skipPath) { $stack.Push($entry) }
-                    continue
-                  }
-                  $extension = [System.IO.Path]::GetExtension($entry).ToLowerInvariant()
-                  if (-not $extensionsSet.ContainsKey($extension)) { continue }
-                  $excluded = $false
-                  foreach ($pattern in $skipFilePatterns) {
-                    if ($pattern.IsMatch($filename)) { $excluded = $true; break }
-                  }
-                  if ($excluded) { continue }
-                  $info = [System.IO.FileInfo]::new($entry)
-                  if ($info.Length -ge $maxBytes) { $filesIgnoredSize++; continue }
-                  $filesScanned++
-                  try {
-                    # V2: carrega o arquivo completo (limitado por csd_max_file_mb),
-                    # e faz a pré-filtragem antes de separar e processar as linhas.
-                    $text = [System.IO.File]::ReadAllText($entry, [System.Text.Encoding]::Default)
-                    if ([string]::IsNullOrEmpty($text)) { continue }
-                    if ($filterActive -and $text.IndexOf($searchTerm, $oic) -lt 0) { continue }
-                    if (-not $signalRx.IsMatch($text)) { continue }
-                    $lineNumber = 0
-                    # Buffer de candidatos anteriores à palavra buscada (até 5 linhas).
-                    $pendingCandidates = New-Object 'System.Collections.Generic.List[object]'
-                    $lastFilterLine = -1000000
-                    foreach ($line in $lineSplitRx.Split($text)) {
-                      $lineNumber++
-                      if ($line -match '^\s*(?:$|#|//|<!--|\*|;)') { continue }
-                      if ($line -match '(?i)(xmlns=|xsi:|encoding=)') { continue }
-                      if ($filterActive) {
-                        # Descartar candidatos afastados, mantendo memória limitada.
-                        for ($idx = $pendingCandidates.Count - 1; $idx -ge 0; $idx--) {
-                          if (($lineNumber - $pendingCandidates[$idx].line) -gt $contextLines) {
-                            $pendingCandidates.RemoveAt($idx)
-                          }
-                        }
-                        # IndexOf é busca literal sem diferença de caixa nem regex/wildcards.
-                        $termFound = $line.IndexOf($searchTerm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
-                        if ($termFound) {
-                          # A referência pode estar depois da URL, por ex. username=AGR_COTA_TESTE.
-                          foreach ($candidate in $pendingCandidates) {
-                            Add-DiscoveredFinding $candidate.value
-                            if ($truncated) { break }
-                          }
-                          $pendingCandidates.Clear()
-                          $lastFilterLine = $lineNumber
-                        }
-                      }
-                      if ($truncated) { break }
-                      if (-not $signalRx.IsMatch($line)) { continue }
-                      $meta = Get-ConnectionMeta $line
-                      if ($extension -in @('.ora', '.tns') -and $meta['database_type'] -eq 'INDEFINIDO') {
-                        $meta['database_type'] = 'ORACLE'
-                      }
-                      $content = Protect-Content $line $meta
-                      $finding = @{
-                        host = $env:COMPUTERNAME
-                        file = $entry
-                        line = $lineNumber
-                        content = $content
-                        database_type = $meta['database_type']
-                        destination = $meta['destination']
-                        database = $meta['database']
-                        port = $meta['port']
-                      }
-                      if (-not $filterActive -or $termFound -or ($lineNumber - $lastFilterLine) -le $contextLines) {
-                        # Sem filtro, comportamento anterior. Com filtro, somente termo/contexto.
-                        Add-DiscoveredFinding $finding
-                      }
-                      else {
-                        [void]$pendingCandidates.Add(@{ line = $lineNumber; value = $finding })
-                      }
-                      if ($truncated) { break }
-                    }
-                  }
-                  catch { Add-ScanError ('Arquivo não analisado: ' + $entry) }
+          # Descoberta baseada nos sinais da v2.8, com exclusões precisas.
+          # Evita reconhecer `host:` dentro de `localhost:` e `DataSource` dentro
+          # de `ObjectDataSource` ou de `DataSourceID` de controles ASP.NET.
+          $dbLinePattern = '(?i)(?:\b(?:jdbc:(?:oracle|postgresql|mysql|sqlserver)|odbc:|oledb:|postgresql://|mysql://|mariadb://|sqlserver://|oracle:)|(?<![\w.-])(?:data\s*source|initial\s+catalog|server|database|provider|driver|dsn|catalog|trusted_connection|integrated\s*security|service_name|sid|tns_admin|oracle_home|(?:database|db)[._-](?:host|port|password|user|username|name|sid)|connection\s*timeout|command\s*timeout|connection\s*strings?|connectionname|connection_name)\s*[=:])'
+          $dbLineRx = [regex]::new($dbLinePattern, $rxOpt)
+          $hostPortRx = [regex]::new('(?i)(?<![\w.-])(?:host|hostname|port)\s*[=:]', $rxOpt)
+          $credentialParamRx = [regex]::new('(?i)(?<![\w.-])(?:password|pwd|passwd|user\s*id|uid|username)\s*[=:]', $rxOpt)
+          $tnsLineRx = [regex]::new('(?i)\(\s*(?:host|port|service_name|sid)\s*=', $rxOpt)
+          $emptyXmlRx = [regex]::new('(?i)^\s*</?\s*(?:connectionstrings?|appsettings|datasources?)\s*/?\s*>\s*$', $rxOpt)
+          $codeOnlyRx = [regex]::new('(?i)\b(?:CreateObject|New-Object)\s*\(?\s*["''](?:ADODB\.Connection|System\.Data\.[\w.]+)["'']\s*\)?', $rxOpt)
+          $serviceEndpointRx = [regex]::new('(?i)\bnet\.tcp://|<\s*(?:endpoint|asp:ObjectDataSource)\b', $rxOpt)
 
-                  if ($truncated) { break }
-                }
-                catch { Add-ScanError ('Erro de acesso: ' + $entry) }
+          function Test-ConnectionLine([string]$line, [string]$extension, [bool]$hasDbContext) {
+              if ($skipRx.IsMatch($line) -or $emptyXmlRx.IsMatch($line)) { return $false }
+              $explicit = $dbLineRx.IsMatch($line)
+              # Endpoints WCF/ASP.NET não são conexões de banco, salvo se houver
+              # parâmetros explícitos de banco na própria linha.
+              if ($serviceEndpointRx.IsMatch($line) -and -not $explicit) { return $false }
+              if ($codeOnlyRx.IsMatch($line) -and -not $explicit) { return $false }
+              # Oracle TNS: as linhas de HOST = ... e PORT = ... são úteis no .ora.
+              if ($extension -in @('.ora', '.tns') -and $tnsLineRx.IsMatch($line)) { return $true }
+              if ($explicit) { return $true }
+              # Preserva HOST=/PORT= da v2 somente se o arquivo possui evidência de DB.
+              if ($hasDbContext -and ($hostPortRx.IsMatch($line) -or $credentialParamRx.IsMatch($line))) { return $true }
+              return $false
+          }
+
+          $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+          if ([System.IO.Directory]::Exists($RootPath)) {
+              $stack.Push((New-Object System.IO.DirectoryInfo -ArgumentList $RootPath))
+          } else {
+              Add-ScanError "Pasta inexistente: $RootPath"
+          }
+          $reparse = [System.IO.FileAttributes]::ReparsePoint
+
+          :scan while ($stack.Count -gt 0) {
+              if ([DateTime]::UtcNow -gt $deadline) { $truncated = $true; Add-ScanError "Limite de tempo atingido em $RootPath"; break }
+              $dir = $stack.Pop()
+
+              if ($doRecurse) {
+                  try {
+                      foreach ($sub in $dir.EnumerateDirectories()) {
+                          if ($dirSkip.Contains($sub.Name)) { continue }
+                          if (($sub.Attributes -band $reparse) -eq $reparse) { continue }
+                          $skipDir = $false
+                          foreach ($sf in $pathSuffixes) { if ($sub.FullName.EndsWith($sf, $oic)) { $skipDir = $true; break } }
+                          if ($skipDir) { continue }
+                          $stack.Push($sub)
+                      }
+                  } catch [System.UnauthorizedAccessException] {
+                      Add-ScanError "Acesso negado: $($dir.FullName)"
+                      continue
+                  } catch {
+                      Add-ScanError "Enumeração: $($dir.FullName)"
+                      continue
+                  }
               }
-            }
-            catch { Add-ScanError ('Erro de enumeração: ' + $current) }
-            if ($truncated) { break }
+
+              try {
+                  foreach ($fi in $dir.EnumerateFiles()) {
+                      if (-not $extSet.Contains($fi.Extension)) { continue }
+                      $skip = $false
+                      foreach ($wp in $filePatterns) { if ($wp.IsMatch($fi.Name)) { $skip = $true; break } }
+                      if ($skip) { continue }
+                      if ($fi.Length -ge $maxBytes) { $filesIgnoredSize++; continue }
+
+                      if ($filesScanned -ge $MaxFiles) { $truncated = $true; Add-ScanError "Limite de arquivos atingido"; break scan }
+                      if ([DateTime]::UtcNow -gt $deadline) { $truncated = $true; Add-ScanError "Limite de tempo atingido em $RootPath"; break scan }
+                      $filesScanned++
+
+                      try {
+                          $text = [System.IO.File]::ReadAllText($fi.FullName, $readEncoding)
+                      } catch {
+                          Add-ScanError "Leitura: $($fi.FullName)"
+                          continue
+                      }
+
+                      if ($text.Length -eq 0) { continue }
+                      if ($filterActive -and $text.IndexOf($searchTerm, $oic) -lt 0) { continue }
+                      $hasDbContext = $dbLineRx.IsMatch($text)
+                      if (-not ($hasDbContext -or (($fi.Extension -in @('.ora','.tns')) -and $tnsLineRx.IsMatch($text)))) { continue }
+
+                      $lines = $splitRx.Split($text)
+                      $near = $null
+                      if ($filterActive) {
+                          $near = New-Object 'System.Collections.Generic.HashSet[int]'
+                          for ($i = 0; $i -lt $lines.Length; $i++) {
+                              if ($lines[$i].IndexOf($searchTerm, $oic) -ge 0) {
+                                  $a = [Math]::Max(0, $i - $ContextLines); $b = [Math]::Min($lines.Length - 1, $i + $ContextLines)
+                                  for ($k = $a; $k -le $b; $k++) { [void]$near.Add($k) }
+                              }
+                          }
+                      }
+
+                      for ($i = 0; $i -lt $lines.Length; $i++) {
+                          if ($filterActive -and -not $near.Contains($i)) { continue }
+                          $line = $lines[$i]
+                          if (-not (Test-ConnectionLine $line $fi.Extension $hasDbContext)) { continue }
+                          $meta = Get-ConnectionMeta $line
+                          $findings.Add([ordered]@{
+                              host     = $HostLabel
+                              file     = $fi.FullName
+                              line     = $i + 1
+                              content  = (Protect-Content $line $meta)
+                              database_type = $meta.db_type
+                              destination = $meta.target
+                              database = $meta.database
+                              port     = $meta.port
+                          })
+                          if ($findings.Count -ge $MaxMatches) { $truncated = $true; Add-ScanError "Limite de ocorrências atingido"; break scan }
+                      }
+                  }
+              } catch {
+                  Add-ScanError "Enumeração de arquivos: $($dir.FullName)"
+              }
           }
-          $elapsed = ([DateTime]::UtcNow - $started).TotalSeconds
-          $status = if ($errorCounter -gt 0 -or $truncated) { 'PARCIAL' } else { 'OK' }
-          $Ansible.Result = @{
-            status = $status
-            host = $env:COMPUTERNAME
-            files_scanned = $filesScanned
-            files_ignored_size = $filesIgnoredSize
-            matches_count = $findings.Count
-            errors_count = $errorCounter
-            errors_sample = @($errors.ToArray())
-            elapsed_seconds = [math]::Round($elapsed, 2)
-            drives = @($roots.ToArray())
-            truncated = $truncated
-            results = @($findings.ToArray())
+
+          $Ansible.Result = [ordered]@{
+              path               = $RootPath
+              files_scanned      = $filesScanned
+              files_ignored_size = $filesIgnoredSize
+              matches_count      = $findings.Count
+              errors_count       = $errorsCount
+              errors_sample      = $errors.ToArray()
+              elapsed_seconds    = [int][Math]::Round(([DateTime]::UtcNow - $started).TotalSeconds)
+              truncated          = $truncated
+              results            = $findings.ToArray()
           }
+      # Timeout na task; scanner recebe orçamento menor e tenta retornar PARCIAL antes.
       timeout: "{{ csd_chunk_timeout_sec | int }}"
       register: csd_chunk_response
       ignore_unreachable: true
@@ -334,7 +345,7 @@
         csd_acc_errors_sample: "{{ (csd_acc_errors_sample + (csd_chunk_response.result.errors_sample | default([])))[:20] }}"
         csd_acc_truncated: "{{ csd_acc_truncated | bool or csd_chunk_response.result.truncated | default(false) | bool }}"
         csd_acc_failed_paths: >-
-          {{ csd_acc_failed_paths + ([csd_chunk.path ~ ' (incompleta: limite da pasta)']
+          {{ csd_acc_failed_paths + ([csd_chunk.path ~ ' (incompleta: limite de tempo/arquivos/ocorrências)']
              if csd_chunk_response.result.truncated | default(false) | bool else []) }}
       no_log: true
 
