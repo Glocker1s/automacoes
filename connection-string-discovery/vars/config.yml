@@ -16,6 +16,15 @@ csd_extensions:
 
 csd_excluded_directory_names:
   - Windows
+  - '$WinREAgent'
+  - WindowsRE
+  - Config.Msi
+  - PerfLogs
+  - All Users
+  - Group Policy
+  - Microsoft.NET
+  - dotnet
+  - sxs
   - '$Recycle.Bin'
   - System Volume Information
   - Program Files
@@ -35,22 +44,35 @@ csd_excluded_directory_names:
   - backup
   - .vs
   - obj
-  - bin
 # Exclusões são aplicadas antes de descer nos diretórios (melhora de desempenho).
+# Caminhos ignorados pelo sufixo, sem descartar toda a pasta bin.
+csd_excluded_path_suffixes:
+  - '\AppData\Local\Microsoft'
+  - '\AppData\Roaming\Microsoft'
+  - '\bin\Debug'
+  - '\bin\Release'
+  - '\inetpub\history'
+
 csd_excluded_filename_patterns:
   - '*.log'
   - '*.bak'
   - '*test*'
   - '*sample*'
   - '*exemplo*'
+  - 'packages.config'
 
 csd_scan_scope: all_local  # all_local | custom
 csd_custom_roots: []      # Ex.: ['D:\\Apps', 'E:\\Sites']
 csd_max_file_mb: 10
 csd_max_files_per_host: 100000
 csd_max_matches_per_host: 5000
-csd_max_duration_seconds: 3600
-csd_max_content_chars: 900
+# Atingir o limite não significa descoberta completa: pastas pendentes são listadas.
+csd_max_duration_seconds: 3600  
+csd_chunk_timeout_sec: 600      # Limite operacional por pasta (task WinRM).
+csd_ping_timeout_sec: 90
+csd_filter_context_lines: 5
+csd_live_output: true          # Resumo de quantidade/tempo por pasta, sem conteúdo.
+csd_max_content_chars: 2000
 
 # Conexão padrão para hosts criados com add_host; adaptar ao ambiente.
 csd_winrm_transport: ntlm
@@ -58,6 +80,8 @@ csd_winrm_port: 5985
 csd_winrm_server_cert_validation: validate
 csd_winrm_operation_timeout_sec: 120
 csd_winrm_read_timeout_sec: 150
+# Com strategy: free, simultaneidade é controlada pelos Forks do Job Template.
+# Mantido por compatibilidade com configurações antigas; não é usado na varredura.
 csd_parallel_hosts: 8
 
 # ==========================================================================
@@ -87,7 +111,7 @@ cifs_workgroup: "{{ csd_cifs_workgroup }}"
 # CSV até o limite: anexo normal. Acima: TAR.GZ. Se o pacote continuar
 # acima do limite, publica somente no CIFS e envia e-mail sem anexo.
 csd_csv_compress_enabled: true
-csd_csv_attachment_safe_limit_mb: 0.001
+csd_csv_attachment_safe_limit_mb: 5
 
 # Saída: relatórios temporários dentro do Execution Environment.
 csd_keep_reports_on_controller: false
