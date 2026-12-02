@@ -88,15 +88,15 @@
                   {% endfor %}
                 </tr>
                 {% set ns = namespace(row=0) %}
-                {% for env in ['prd', 'dr', 'hml', 'dev'] %}
+                {% for env in (csd_reports | map(attribute='environment') | unique | sort | list) %}
                   {% set envhosts = csd_reports | selectattr('environment', 'equalto', env) | list %}
                   {% if envhosts | length > 0 %}
                     {% set ns.row = ns.row + 1 %}
                     <tr bgcolor="{{ '#fafafa' if ns.row is even else '#ffffff' }}">
                       <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ env | upper | e }}</td>
                       <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ envhosts | length }}</td>
-                      <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ envhosts | sum(attribute='files_scanned') }}</td>
-                      <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ envhosts | sum(attribute='matches_count') }}</td>
+                      <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ envhosts | map(attribute='files_scanned') | map('int') | sum }}</td>
+                      <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ envhosts | map(attribute='matches_count') | map('int') | sum }}</td>
                       <td style="padding:10px 11px;border-bottom:1px solid #e2e4e6;">{{ envhosts | rejectattr('status', 'equalto', 'OK') | list | length }}</td>
                     </tr>
                   {% endif %}
@@ -162,12 +162,22 @@
                     <strong>{{ host.host | default('Servidor não identificado') | e }}</strong> ({{ host.environment | default('?') | upper | e }}) —
                     {% if host.status == 'UNREACHABLE' %}
                       <strong>Inacessível:</strong> Sem resposta pelo WinRM. Verifique conexão e credenciais.
-                    {% elif host.status == 'ERROR' %}
-                      <strong>Erro:</strong> A varredura não foi concluída. Consulte o Job no AAP.
+                    {% elif host.status == 'ERROR' or host.status == 'TIMEOUT' %}
+                      <strong>{{ 'Timeout' if host.status == 'TIMEOUT' else 'Erro' }}:</strong> A varredura não foi concluída. Consulte o Job no AAP.
                     {% elif host.status == 'PARCIAL' %}
                       <strong>Parcial:</strong> Alguns arquivos não foram verificados. Confira limites e permissões.
                     {% else %}
                       <strong>{{ host.status | default('Aviso') | e }}:</strong> Consulte o Job no AAP.
+                    {% endif %}
+                    {% set _pending = host.failed_paths | default([]) %}
+                    {% if _pending | length > 0 %}
+                      <div style="margin-top:5px;font-size:12px;color:#555555;">
+                        Caminhos não concluídos ({{ _pending | length }}):
+                        {% for path in _pending[:3] %}
+                          {{ path | e }}{{ '; ' if not loop.last else '' }}
+                        {% endfor %}
+                        {% if _pending | length > 3 %} e outros {{ _pending | length - 3 }}.{% endif %}
+                      </div>
                     {% endif %}
                   </td>
                 </tr>
