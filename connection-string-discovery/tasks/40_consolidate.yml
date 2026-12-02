@@ -31,7 +31,7 @@
     csd_total_hosts: '{{ csd_reports | length }}'
     csd_ok_hosts: "{{ csd_reports | selectattr('status', 'equalto', 'OK') | list | length }}"
     csd_partial_hosts: "{{ csd_reports | selectattr('status', 'equalto', 'PARCIAL') | list | length }}"
-    csd_error_hosts: "{{ csd_reports | selectattr('status', 'in', ['ERROR', 'UNREACHABLE']) | list | length }}"
+    csd_error_hosts: "{{ csd_reports | selectattr('status', 'in', ['ERROR', 'UNREACHABLE', 'TIMEOUT']) | list | length }}"
     csd_total_files: "{{ csd_reports | map(attribute='files_scanned') | map('int') | sum }}"
     csd_total_errors: "{{ csd_reports | map(attribute='errors_count') | map('int') | sum }}"
     csd_timestamp: "{{ now(utc=true, fmt='%Y%m%d_%H%M%S') }}"
