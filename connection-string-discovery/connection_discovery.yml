@@ -12,8 +12,7 @@
 - name: CSD | Descobrir configurações em Windows
   hosts: csd_targets
   gather_facts: false
-  strategy: linear
-  serial: "{{ csd_parallel_hosts | int }}"
+  strategy: free
   ignore_unreachable: true
   vars_files:
     - vars/config.yml
