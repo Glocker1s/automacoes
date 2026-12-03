@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Relatório - Mock Início do Dia</title>
+  <style>
+    body { font-family: Arial, sans-serif; font-size: 14px; }
+    h1, h2, h3 { color: #1f2937; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 20px; }
+    th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; }
+    th { background: #e5e7eb; }
+    .ok { color: #16a34a; font-weight: bold; }
+    .fail { color: #dc2626; font-weight: bold; }
+    .mono { font-family: "Courier New", monospace; }
+    pre { white-space: pre-wrap; font-family: "Courier New", monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Relatório - Automação Início do Dia</h1>
+  <p>Gerado em: {{ ansible_date_time.date }} {{ ansible_date_time.time }}</p>
+
+  {% set report_obj = report if report is mapping else {} %}
+
+  {% set steps = report_obj.get('steps', {}) if report_obj is mapping else {} %}
+  {% set show_umdf    = steps.get('umdf', false) if steps is mapping else false %}
+  {% set show_pods    = steps.get('pods', false) if steps is mapping else false %}
+  {% set show_cheetah = steps.get('cheetah', false) if steps is mapping else false %}
+  {% set show_bd      = steps.get('bd_flavour', false) if steps is mapping else false %}
+
+  {% set steps_list = steps if (steps is sequence and steps is not string) else ([steps] if steps else []) %}
+
+  {% if steps_list %}
+    <p><strong>STEP(s) selecionados:</strong></p>
+    <ul>
+      {% for s in steps_list %}
+        <li>{{ s }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {# aliases seguros #}
+  {% set exch    = report_obj.get('exchange_calendar', {}) if report_obj is mapping else {} %}
+  {% set mkt     = report_obj.get('marketdata', {}) if report_obj is mapping else {} %}
+  {% set umdf    = report_obj.get('umdf', {}) if report_obj is mapping else {} %}
+  {% set streams = report_obj.get('streams', {}) if report_obj is mapping else {} %}
+  {% set dds     = report_obj.get('dds_stream', {}) if report_obj is mapping else {} %}
+  {% set jobs    = report_obj.get('jobs', {}) if report_obj is mapping else {} %}
+  {% set cheetah = report_obj.get('cheetah', {}) if report_obj is mapping else {} %}
+  {% set fix     = report_obj.get('fix', {}) if report_obj is mapping else {} %}
+
+  {% set exch_rows = exch.get('rows', []) if exch is mapping else [] %}
+  {% set mkt_rows = mkt.get('stream_loaded_rows', []) if mkt is mapping else [] %}
+  {% set umdf_channels = umdf.get('channels', []) if umdf is mapping else [] %}
+  {% set umdf_high_delta = umdf.get('high_delta', []) if umdf is mapping else [] %}
+  {% set streams_channels = streams.get('channels', []) if streams is mapping else [] %}
+  {% set streams_synced_channels = streams.get('synced_channels', []) if streams is mapping else [] %}
+  {% set dds_tests = dds.get('tests', []) if dds is mapping else [] %}
+  {% set dds_channels = dds.get('channels', []) if dds is mapping else [] %}
+  {% set cheetah_pods = cheetah.get('pods', []) if cheetah is mapping else [] %}
+  {% set cheetah_delete_output = cheetah.get('delete_output', '') if cheetah is mapping else '' %}
+
+  {% set sec = namespace(idx=0) %}
+
+  {# 1) Calendário de Pregão #}
+  {% if show_bd and exch_rows %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. Calendário de Pregão (tb_exchange_calendar)</h2>
+
+    {% set rows = exch_rows | sort(attribute='dt_trade_day') %}
+    {% set hoje = rows[-1:] %}
+    {% set outros = rows[0:-1] %}
+
+    <h3>{{ sec.idx }}.1 Dia de pregão ativo para o mock</h3>
+    {% if hoje and hoje[0] is mapping %}
+      {% set r = hoje[0] %}
+      <table>
+        <tr><th>Campo</th><th>Valor</th></tr>
+        {% for it in (r | dict2items) %}
+          <tr>
+            <th>{{ it.key }}</th>
+            <td>{{ it.value }}</td>
+          </tr>
+        {% endfor %}
+      </table>
+    {% endif %}
+
+    {% if outros %}
+      <h3>{{ sec.idx }}.2 Dias anteriores fechados</h3>
+      {% for r in outros %}
+        {% if r is mapping %}
+          <table>
+            <tr><th>Campo</th><th>Valor</th></tr>
+            {% for it in (r | dict2items) %}
+              <tr>
+                <th>{{ it.key }}</th>
+                <td>{{ it.value }}</td>
+              </tr>
+            {% endfor %}
+          </table>
+        {% endif %}
+      {% endfor %}
+    {% endif %}
+  {% endif %}
+
+  {# 2) Status do FIX / Heartbeat #}
+  {% if show_bd and (fix is mapping) and (fix | length > 0) %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. Status do FIX / Heartbeat</h2>
+
+    <p>FLAVOUR ativo atual:
+      <strong>{{ fix.get('flavour_active', 'N/A') }}</strong>
+    </p>
+
+    <p>Heartbeat:
+      {% if fix.get('heartbeat_ok', false) %}
+        <span class="ok">OK</span>
+      {% else %}
+        <span class="fail">SEM HEARTBEAT</span>
+      {% endif %}
+    </p>
+    <p>Problema de MsgSeqNum detectado:
+      {% if fix.get('has_msgseq_issue', false) %}
+        <span class="fail">SIM</span>
+      {% else %}
+        NÃO
+      {% endif %}
+    </p>
+    <p>SESSION_RESTART aplicado:
+      {% if fix.get('session_restart_applied', false) %}
+        <span class="ok">SIM</span>
+      {% else %}
+        NÃO
+      {% endif %}
+    </p>
+  {% endif %}
+
+  {# 3) Marketdata – Papel carregado pelo stream-job #}
+  {% set mkt_rowcount = mkt.get('stream_loaded_rowcount') if mkt is mapping else none %}
+  {% if show_bd and (mkt_rowcount is not none or mkt_rows) %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. Marketdata – Papel carregado pelo stream-job</h2>
+
+    {% set stream_count = mkt_rowcount | default('0') %}
+    <p><strong>Quantidade de linhas retornadas:</strong> {{ stream_count }}</p>
+
+    {% if mkt_rows %}
+      {% if mkt_rows[0] is mapping %}
+        {% set spcols = mkt_rows[0].keys() | list %}
+      {% else %}
+        {% set spcols = [] %}
+      {% endif %}
+
+      {% if spcols %}
+        <table>
+          <tr>
+            {% for c in spcols %}<th>{{ c }}</th>{% endfor %}
+          </tr>
+          {% for row in mkt_rows %}
+            <tr>
+              {% for c in spcols %}
+                <td>{{ row[c] }}</td>
+              {% endfor %}
+            </tr>
+          {% endfor %}
+        </table>
+      {% else %}
+        <p>Dados retornados em formato inesperado (não-mapping).</p>
+      {% endif %}
+    {% endif %}
+  {% endif %}
+
+  {# 4) Jobs – Logs recentes #}
+  {% set has_jobs =
+       jobs.get('cadastro_papel') is not none
+       or jobs.get('stock_cache') is not none
+       or jobs.get('start_day') is not none
+  %}
+
+  {% if show_pods and has_jobs %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. Jobs – Logs recentes</h2>
+
+    {% macro render_job(job_obj, label) %}
+      {% if job_obj is mapping %}
+        <h3>{{ label }}</h3>
+
+        <p><strong>Pod:</strong> <span class="mono">{{ job_obj.get('pod', 'N/A') }}</span></p>
+
+        {% set sh = job_obj.get('start_human', '') %}
+        {% set eh = job_obj.get('end_human', '') %}
+        {% set inicio_hhmm = (sh[11:16] if sh|length >= 16 else 'N/A') %}
+        {% set fim_hhmm    = (eh[11:16] if eh|length >= 16 else 'N/A') %}
+
+        <p><strong>Início:</strong> {{ inicio_hhmm }}</p>
+        <p><strong>Fim:</strong> {{ fim_hhmm }}</p>
+
+        {% set dur_s = (job_obj.get('duration_seconds', 0) | int) %}
+        {% set dur_min = ((dur_s + 59) // 60) %}
+        <p><strong>Duração:</strong> {{ dur_min }} min</p>
+
+        {% set log = job_obj.get('log_tail', '') %}
+        {% if log %}
+          {% set all_lines = log.splitlines() %}
+          {% set max_lines = 30 %}
+          {% set last_lines = (all_lines[-max_lines:] if all_lines|length > max_lines else all_lines) %}
+          <p><strong>Últimas {{ last_lines|length }} linhas do log:</strong></p>
+          <pre>{{ last_lines | join('\n') }}</pre>
+        {% else %}
+          <p>Sem logs capturados.</p>
+        {% endif %}
+
+        {% set success_marker = job_obj.get('success_marker', 'exit#3') %}
+        {% if job_obj.get('exit_ok', false) %}
+          <p>Status: <span class="ok">Sucesso ({{ success_marker | e }})</span></p>
+        {% else %}
+          {% set exit_marker = job_obj.get('exit_marker', '') %}
+          {% if exit_marker %}
+            <p>Status: <span class="fail">Erro detectado ({{ exit_marker | e }})</span></p>
+          {% else %}
+            <p>Status: <span class="fail">Sem sucesso (não encontrou {{ success_marker | e }})</span></p>
+          {% endif %}
+        {% endif %}
+      {% endif %}
+    {% endmacro %}
+
+    {{ render_job(jobs.get('cadastro_papel', {}), 'cadastro-papel') }}
+    {{ render_job(jobs.get('stock_cache', {}), 'stock-cache') }}
+    {{ render_job(jobs.get('start_day', {}), 'start-day') }}
+  {% endif %}
+
+  {# 5) UMDF – Canais #}
+  {% if show_umdf and umdf_channels %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. UMDF – Canais</h2>
+    <p><strong>Início UMDF:</strong> {{ umdf.get('start_time', 'N/A') }}</p>
+    <p>Limite de DELTA: {{ umdf.get('delta_threshold', 30) }}</p>
+
+    <table>
+      <tr>
+        <th>Canal</th>
+        <th>Delta</th>
+        <th>Status</th>
+      </tr>
+      {% for ch in umdf_channels %}
+        {% set chm = ch if ch is mapping else {} %}
+        <tr>
+          <td>{{ chm.get('canal', '') }}</td>
+          <td>{{ chm.get('delta', '') }}</td>
+          <td>
+            {% if (chm.get('delta', 0) | int) > (umdf.get('delta_threshold', 30) | int) %}
+              <span class="fail">ALTO</span>
+            {% else %}
+              <span class="ok">OK</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+
+    {% if umdf_high_delta %}
+      <p><strong>Canais com DELTA acima do limite:</strong></p>
+      <ul>
+        {% for ch in umdf_high_delta %}
+          {% set chm = ch if ch is mapping else {} %}
+          <li>Canal {{ chm.get('canal', '') }} – DELTA {{ chm.get('delta', '') }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  {% endif %}
+
+  {# 6) Streams – Marketdata #}
+  {% if show_pods and streams_channels %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. Streams – Marketdata</h2>
+    <p><strong>Início Streams:</strong> {{ streams.get('start_time', 'N/A') }}</p>
+    <p><strong>Telnet:</strong> {{ streams.get('telnet_endpoint', 'N/A') }}</p>
+    <p><strong>Canais sincronizados:</strong> {{ streams.get('synced_count', 0) }}</p>
+
+    {% if streams_synced_channels %}
+      <p><strong>Lista (canais):</strong> {{ streams_synced_channels | join(', ') }}</p>
+    {% endif %}
+    <p>Limite de DELTA: {{ streams.get('delta_threshold', 30) }}</p>
+
+    <table>
+      <tr>
+        <th>Namespace</th>
+        <th>Pod</th>
+        <th>Canal</th>
+        <th>Delta</th>
+        <th>Status</th>
+      </tr>
+      {% for ch in streams_channels %}
+        {% set chm = ch if ch is mapping else {} %}
+        <tr>
+          <td>{{ chm.get('namespace', '') }}</td>
+          <td>{{ chm.get('pod', '') }}</td>
+          <td>{{ chm.get('canal', '') }}</td>
+          <td>{{ chm.get('delta', '') }}</td>
+          <td>
+            {% if (chm.get('delta', 0) | int) > (streams.get('delta_threshold', 30) | int) %}
+              <span class="fail">ALTO</span>
+            {% else %}
+              <span class="ok">OK</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
+  {# 7) DDS-Stream – Testes de Telnet e Canais #}
+  {% set dds_has_data =
+       (dds.get('namespace') if dds is mapping else none)
+       or (dds.get('pod') if dds is mapping else none)
+       or dds_tests
+       or dds_channels
+  %}
+  {% if show_pods and dds_has_data %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. DDS-Stream – Testes de Telnet e Canais</h2>
+
+    <p>
+      <strong>Namespace:</strong> {{ dds.get('namespace', 'N/A') if dds is mapping else 'N/A' }}
+
+      <strong>Pod:</strong> {{ dds.get('pod', 'N/A') if dds is mapping else 'N/A' }}
+    </p>
+
+    {% if dds_tests %}
+      <h3>{{ sec.idx }}.1 Testes de Telnet</h3>
+      <table>
+        <tr>
+          <th>Teste</th>
+          <th>Host</th>
+          <th>Porta</th>
+          <th>Status</th>
+        </tr>
+        {% for t in dds_tests %}
+          {% set tm = t if t is mapping else {} %}
+          <tr>
+            <td>{{ tm.get('name', '') }}</td>
+            <td>{{ tm.get('host', '') }}</td>
+            <td>{{ tm.get('port', '') }}</td>
+            <td>
+              {% if tm.get('ok', false) %}
+                <span class="ok">OK</span>
+              {% else %}
+                <span class="fail">FALHA</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </table>
+    {% endif %}
+
+    {% if dds_channels %}
+      <h3>{{ sec.idx }}.2 Canais DDS (LIST)</h3>
+      <p>Limite de DELTA: {{ dds.get('delta_threshold', 'N/A') if dds is mapping else 'N/A' }}</p>
+      <table>
+        <tr>
+          <th>Canal</th>
+          <th>Delta</th>
+          <th>Status</th>
+        </tr>
+        {% for ch in dds_channels %}
+          {% set chm = ch if ch is mapping else {} %}
+          <tr>
+            <td>{{ chm.get('canal', '') }}</td>
+            <td>{{ chm.get('delta', '') }}</td>
+            <td>
+              {% set dds_threshold = dds.get('delta_threshold') if dds is mapping else none %}
+              {% if dds_threshold is not none %}
+                {% if (chm.get('delta', 0) | int) > (dds_threshold | int) %}
+                  <span class="fail">ALTO</span>
+                {% else %}
+                  <span class="ok">OK</span>
+                {% endif %}
+              {% else %}
+                <span class="ok">N/A</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </table>
+    {% endif %}
+  {% endif %}
+
+  {# 8) Cheetah – Pods reiniciados #}
+  {% set has_cheetah_data = cheetah_pods or cheetah_delete_output %}
+  {% if show_cheetah and has_cheetah_data %}
+    {% set sec.idx = sec.idx + 1 %}
+    <h2>{{ sec.idx }}. Cheetah – Pods reiniciados</h2>
+
+    {% if cheetah_delete_output %}
+      <h3>{{ sec.idx }}.1 Saída do delete</h3>
+      <pre>{{ cheetah_delete_output }}</pre>
+    {% endif %}
+
+    <h3>{{ sec.idx }}.2 Status dos pods após recriação</h3>
+    <p>
+      Status geral:
+      {% set cheetah_all_running = cheetah.get('all_running', false) %}
+      {% if cheetah_all_running %}
+
+        <span class="ok">Todos os pods estão em Running.</span>
+      {% else %}
+        <span class="fail">Há pods que não estão em Running.</span>
+      {% endif %}
+    </p>
+
+    {% if cheetah_pods %}
+      <table>
+        <tr>
+          <th>Pod</th>
+          <th>Fase</th>
+        </tr>
+        {% for p in cheetah_pods %}
+          {% set pm = p if p is mapping else {} %}
+          <tr>
+            <td>{{ pm.get('name', '') }}</td>
+            <td>
+              {% if pm.get('phase', '') == 'Running' %}
+                <span class="ok">{{ pm.get('phase', '') }}</span>
+              {% else %}
+                <span class="fail">{{ pm.get('phase', '') }}</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </table>
+    {% endif %}
+  {% endif %}
+
+  {% if sec.idx == 0 %}
+    <h2>Nenhuma seção foi gerada</h2>
+    <p>O STEP selecionado não produziu dados para relatório (ou as tasks correspondentes não foram executadas).</p>
+  {% endif %}
+
+</body>
+</html>

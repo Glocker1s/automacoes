@@ -1,0 +1,130 @@
+- name: Definir jobs e tempos
+  ansible.builtin.set_fact:
+    marketdata_jobs:
+      - key: cadastro_papel
+        dc_label: cadastro-papel-job
+        success_marker: 'Processo "/usr/bin/java" encerrado normalmente'
+        error_marker: 'Processo "/usr/bin/java" encerrado com erro'
+        logs_current_execution: true
+        timeout_seconds: 1700
+        logs_since: "30m"
+      - key: stock_cache
+        dc_label: stock-cache-job
+        success_marker: "exit#3"
+        error_marker: "exit#"
+        timeout_seconds: 600
+        logs_since: "10m"
+      - key: start_day
+        dc_label: start-day-job
+        success_marker: "exit#3"
+        error_marker: "exit#"
+        timeout_seconds: 900
+        logs_since: "20m"
+    marketdata_poll_interval: "{{ marketdata_poll_interval | default(10) | int }}"
+    marketdata_start_command: "{{ marketdata_start_command | default('start') }}"
+  changed_when: false
+
+- name: Inicializar report de jobs
+  ansible.builtin.set_fact:
+    inicio_jobs_report: {}
+  changed_when: false
+
+- name: Inicializar lista
+  set_fact:
+    marketdata_runs: []
+
+- name: Executar jobs
+  ansible.builtin.include_tasks: 46_marketdata_run_one_job.yml
+  loop: "{{ marketdata_jobs }}"
+  loop_control:
+    loop_var: job
+
+- name: Normalizar report final
+  ansible.builtin.set_fact:
+    inicio_jobs_report: >-
+      {{
+        (inicio_jobs_report | default({}))
+        | combine({
+            item.job.key: {
+              'dc': item.job.dc_label,
+              'rc': (item.rc | default(0)),
+              'pod': (
+                (item.stdout_lines | default([]))
+                | select('match', '^__POD__=')
+                | map('regex_replace', '^__POD__=', '')
+                | list
+                | first
+                | default('N/A')
+              ),
+              'status': (
+                (item.stdout_lines | default([]))
+                | select('match', '^__STATUS__=')
+                | map('regex_replace', '^__STATUS__=', '')
+                | list
+                | last
+                | default('N/A')
+              ),
+              'start_human': (
+                (item.stdout_lines | default([]))
+                | select('match', '^__START_HUMAN__=')
+                | map('regex_replace', '^__START_HUMAN__=', '')
+                | list
+                | first
+                | default('N/A')
+              ),
+              'end_human': (
+                (item.stdout_lines | default([]))
+                | select('match', '^__END_HUMAN__=')
+                | map('regex_replace', '^__END_HUMAN__=', '')
+                | list
+                | first
+                | default('N/A')
+              ),
+              'duration_seconds': (
+                (
+                  (item.stdout_lines | default([]))
+                  | select('match', '^__DURATION_SECONDS__=')
+                  | map('regex_replace', '^__DURATION_SECONDS__=', '')
+                  | list
+                  | first
+                  | default('0')
+                ) | int
+              ),
+              'exit_marker': (
+                (item.stdout_lines | default([]))
+                | select('match', '^__EXIT_MARKER__=')
+                | map('regex_replace', '^__EXIT_MARKER__=', '')
+                | list
+                | first
+                | default('')
+              ),
+              'success_marker': (item.job.success_marker | default('exit#3')),
+              'exit_ok': (item.rc | default(2) | int == 0),
+              'has_exit_error': (
+                (item.stdout_lines | default([]))
+                | select('match', '^__STATUS__=')
+                | list
+                | last
+                | default('') == '__STATUS__=EXIT_MARKER_ERROR'
+              ),
+              'log_tail': (
+                (
+                  (item.stdout_lines | default([]))
+                  [(
+                    (item.stdout_lines | default([])).index('__LOG_BEGIN__') + 1
+                  ):
+                  (
+                    (item.stdout_lines | default([])).index('__LOG_END__')
+                  )]
+                  if ('__LOG_BEGIN__' in (item.stdout_lines | default([]))
+                      and '__LOG_END__' in (item.stdout_lines | default([])))
+                  else []
+                )
+                | join('\n')
+                | trim
+              )
+            }
+          }, recursive=True)
+      }}
+  loop: "{{ marketdata_runs | default([]) }}"
+  changed_when: false

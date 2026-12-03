@@ -1,0 +1,152 @@
+- name: Criar variável do job atual
+  set_fact:
+    current_job: "{{ job }}"
+
+- name: Executar job {{ job.key }}
+  ansible.builtin.shell: |
+    set -euo pipefail
+    LOG_ARGS=(--since="$LOGS_SINCE")
+
+    START_TS="$(date +%s)"
+    START_HUMAN="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "__START_TS__=${START_TS}"
+    echo "__START_HUMAN__=${START_HUMAN}"
+
+    # Validar marcadores antes de iniciar o job.
+    if [[ -z "$SUCCESS_MARKER" || -z "$ERROR_MARKER" || "${SUCCESS_MARKER,,}" == "${ERROR_MARKER,,}" ]]; then
+      echo "__STATUS__=INVALID_MARKER_CONFIG"
+      echo "__ERROR__=Configure marcadores de sucesso e erro distintos e não vazios para ${DC}."
+      exit 2
+    fi
+    if [[ "$ERROR_MARKER" == "exit#" && ! "$SUCCESS_MARKER" =~ ^exit#[0-9]+$ ]]; then
+      echo "__STATUS__=INVALID_MARKER_CONFIG"
+      echo "__ERROR__=Com error_marker exit#, o success_marker deve ser um código exit# seguido de números."
+      exit 2
+    fi
+    if [[ "$LOGS_CURRENT_EXECUTION" != "true" && "$LOGS_CURRENT_EXECUTION" != "false" ]]; then
+      echo "__STATUS__=INVALID_MARKER_CONFIG"
+      echo "__ERROR__=logs_current_execution deve ser true ou false."
+      exit 2
+    fi
+
+    POD="$(oc -n "$NS" get pods -l deploymentconfig="$DC" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+    if [ -z "${POD:-}" ]; then
+      echo "__STATUS__=NO_POD"
+      echo "__ERROR__=Nenhum pod encontrado para deploymentconfig=${DC}"
+      END_TS="$(date +%s)"
+      END_HUMAN="$(date '+%Y-%m-%d %H:%M:%S')"
+      echo "__END_TS__=${END_TS}"
+      echo "__END_HUMAN__=${END_HUMAN}"
+      echo "__DURATION_SECONDS__=$(( END_TS - START_TS ))"
+      exit 2
+    fi
+
+    echo "__POD__=${POD}"
+    echo "__STATUS__=STARTING"
+    if [ "$LOGS_CURRENT_EXECUTION" = "true" ]; then
+      LOG_ARGS=(--since-time="$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')")
+    fi
+    oc -n "$NS" exec "$POD" -- "$START_CMD" >/dev/null 2>&1 || true
+
+    echo "__STATUS__=WAITING_EXIT_MARKER"
+    END_DEADLINE=$(( $(date +%s) + TIMEOUT ))
+    FOUND_SUCCESS=0
+    FOUND_ERROR=0
+    EXIT_MARKER=""
+    ERROR_MSG=""
+
+    while [ "$(date +%s)" -lt "$END_DEADLINE" ]; do
+      LOG_CHUNK="$(oc -n "$NS" logs "$POD" "${LOG_ARGS[@]}" 2>/dev/null || true)"
+
+      if [ "$ERROR_MARKER" = "exit#" ]; then
+        # Modo legado: priorizar o código de sucesso, mas comparar o código inteiro.
+        EXIT_CODES="$(printf '%s\n' "$LOG_CHUNK" | grep -Eio 'exit#[0-9]+' || true)"
+        if grep -Fxi -- "$SUCCESS_MARKER" <<< "$EXIT_CODES" >/dev/null; then
+          FOUND_SUCCESS=1
+          EXIT_MARKER="$SUCCESS_MARKER"
+          break
+        fi
+        OTHER_EXIT="$(printf '%s\n' "$EXIT_CODES" | tail -n 1)"
+        if [ -n "$OTHER_EXIT" ]; then
+          FOUND_ERROR=1
+          EXIT_MARKER="$OTHER_EXIT"
+          ERROR_MSG="Job ${DC} retornou marcador de erro ${EXIT_MARKER}. Necessário verificar o processamento."
+          break
+        fi
+      else
+        # Modo texto: procurar mensagens literais e considerar a última linha terminal.
+        MATCH_LOG="${LOG_CHUNK//$'\u00a0'/ }"
+        LAST_LINE="$(printf '%s\n' "$MATCH_LOG" | grep -Fi -e "$SUCCESS_MARKER" -e "$ERROR_MARKER" | tail -n 1 || true)"
+        if [ -n "$LAST_LINE" ]; then
+          if grep -Fi -- "$ERROR_MARKER" <<< "$LAST_LINE" >/dev/null; then
+            FOUND_ERROR=1
+            EXIT_MARKER="$ERROR_MARKER"
+            ERROR_MSG="Job ${DC} retornou erro: ${LAST_LINE}. Necessário verificar o processamento."
+          else
+            FOUND_SUCCESS=1
+            EXIT_MARKER="$SUCCESS_MARKER"
+          fi
+          break
+        fi
+      fi
+
+      sleep "$INTERVAL"
+    done
+
+    END_TS="$(date +%s)"
+    END_HUMAN="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "__END_TS__=${END_TS}"
+    echo "__END_HUMAN__=${END_HUMAN}"
+    echo "__DURATION_SECONDS__=$(( END_TS - START_TS ))"
+
+    if [ -n "${EXIT_MARKER:-}" ]; then
+      echo "__EXIT_MARKER__=${EXIT_MARKER}"
+    fi
+
+    if [ -n "${ERROR_MSG:-}" ]; then
+      echo "__ERROR__=${ERROR_MSG}"
+    fi
+
+    echo "__LOG_BEGIN__"
+    oc -n "$NS" logs "$POD" "${LOG_ARGS[@]}" 2>/dev/null | tail -n 200 || true
+    echo "__LOG_END__"
+
+    if [ "$FOUND_SUCCESS" -eq 1 ]; then
+      if [ "$SUCCESS_MARKER" = "exit#3" ] && [ "$ERROR_MARKER" = "exit#" ]; then
+        echo "__STATUS__=EXIT3_OK"
+      else
+        echo "__STATUS__=SUCCESS_MARKER_OK"
+      fi
+      exit 0
+    elif [ "$FOUND_ERROR" -eq 1 ]; then
+      echo "__STATUS__=EXIT_MARKER_ERROR"
+      exit 2
+    else
+      echo "__STATUS__=TIMEOUT_NO_EXIT_MARKER"
+      echo "__ERROR__=Job ${DC} não apresentou marcador de sucesso (${SUCCESS_MARKER}) nem de erro dentro do timeout de ${TIMEOUT}s. Necessário verificar."
+      exit 2
+    fi
+  environment:
+    KUBECONFIG: "{{ kubeconfig_th }}"
+    NS: "{{ marketdata_namespace_th }}"
+    DC: "{{ job.dc_label }}"
+    TIMEOUT: "{{ job.timeout_seconds }}"
+    INTERVAL: "{{ marketdata_poll_interval }}"
+    LOGS_SINCE: "{{ job.logs_since }}"
+    START_CMD: "{{ marketdata_start_command }}"
+    SUCCESS_MARKER: "{{ job.success_marker | default('exit#3') }}"
+    ERROR_MARKER: "{{ job.error_marker | default('exit#') }}"
+    LOGS_CURRENT_EXECUTION: "{{ job.logs_current_execution | default(false) | string | lower }}"
+  register: job_result
+  args:
+    executable: /bin/bash
+
+
+- name: Acumular resultado
+  set_fact:
+    marketdata_runs: "{{ marketdata_runs + [ {
+      'job': job,
+      'rc': job_result.rc,
+      'stdout': job_result.stdout,
+      'stdout_lines': job_result.stdout_lines | default([])
+      } ] }}"
