@@ -70,11 +70,11 @@
 - name: Validar modo escolhido para TLS/HTTP
   ansible.builtin.assert:
     that:
-      - (f5_validation_target_mode | default('vip') | lower | trim) in ['vip', 'dns', 'auto']
+      - (f5_validation_target_mode | default('vip') | lower | trim) in ['vip', 'dns']
       - (f5_validation_connect_timeout | default(5) | int) > 0
       - (f5_validation_total_timeout | default(15) | int) > 0
     fail_msg: >-
-      f5_validation_target_mode deve ser vip, dns ou auto; timeouts devem ser
+      f5_validation_target_mode deve ser vip ou dns; timeouts devem ser
       inteiros positivos.
   changed_when: false
 
@@ -105,48 +105,8 @@
   when: (f5_validation_target_mode | default('vip') | lower | trim) == 'dns'
   changed_when: false
 
-# Em auto, a decisão é tomada por conectividade TCP, ANTES de validar certificado
-# e HTTP. Isso evita mascarar certificado incorreto ou retorno HTTP 500.
-# Só testa cada VIP uma vez mesmo quando há diversas SANs.
-- name: Testar TCP dos VIPs no modo auto
-  ansible.builtin.command:
-    argv:
-      - python3
-      - -c
-      - |
-        import socket
-        import sys
-        try:
-            with socket.create_connection(
-                (sys.argv[1], int(sys.argv[2])), float(sys.argv[3])
-            ):
-                pass
-        except (OSError, ValueError):
-            sys.exit(1)
-      - "{{ item.rsplit(':', 1)[0] }}"
-      - "{{ item.rsplit(':', 1)[1] }}"
-      - "{{ f5_validation_connect_timeout | default(5) | string }}"
-  loop: "{{ _validate_entries_expanded | map(attribute='target') | unique | list }}"
-  loop_control:
-    label: "{{ item }}"
-  register: _f5_validation_vip_tcp_raw
-  changed_when: false
-  failed_when: false
-  delegate_to: localhost
-  when: (f5_validation_target_mode | default('vip') | lower | trim) == 'auto'
-
-- name: Montar índice de acessibilidade dos VIPs
-  ansible.builtin.set_fact:
-    _f5_validation_vip_tcp_by_target: >-
-      {%- set out = {} -%}
-      {%- for r in (_f5_validation_vip_tcp_raw.results | default([])) -%}
-        {%- if not (r.skipped | default(false)) -%}
-          {%- set _ = out.update({r.item: (r.rc | default(1) | int) == 0}) -%}
-        {%- endif -%}
-      {%- endfor -%}
-      {{ out }}
-  changed_when: false
-
+# Modo explícito, sem fallback automático: mantém a descoberta do F5 e muda
+# apenas o destino usado pelos comandos de verificação.
 - name: Selecionar endpoint de validação por entrada
   ansible.builtin.set_fact:
     _validate_entries_runtime: >-
@@ -154,19 +114,13 @@
       {%- set mode = f5_validation_target_mode | default('vip') | lower | trim -%}
       {%- for e in (_validate_entries_expanded | default([])) -%}
         {%- set sni = e.sni | default('') | string | trim -%}
-        {%- set vip_ok = _f5_validation_vip_tcp_by_target.get(e.target, true) -%}
-        {%- set dns_valid = (sni | length > 0) and ('*' not in sni) and (' ' not in sni) and ('/' not in sni) and (':' not in sni) -%}
-        {%- set use_dns = (mode == 'dns') or (mode == 'auto' and not vip_ok and dns_valid) -%}
         {%- set port = e.target.rsplit(':', 1)[1] -%}
-        {%- set connect_host = sni if use_dns else e.target.rsplit(':', 1)[0] -%}
+        {%- set connect_host = sni if mode == 'dns' else e.target.rsplit(':', 1)[0] -%}
         {%- set _ = out.append(e | combine({
           'connect_host': connect_host,
           'connect_port': port,
           'connect_target': connect_host ~ ':' ~ port,
-          'validation_method': 'dns' if use_dns else 'vip',
-          'validation_requested_mode': mode,
-          'fallback_used': (mode == 'auto' and use_dns),
-          'vip_tcp_ok': vip_ok
+          'validation_method': mode
         })) -%}
       {%- endfor -%}
       {{ out }}
@@ -294,11 +248,8 @@
       'http_ok': _http_ok,
       'http_error': _herr,
       'ok': (_tls_ok and _http_ok),
-      'validation_requested_mode': _entry.validation_requested_mode,
       'validation_method': _entry.validation_method,
-      'connect_target': _entry.connect_target,
-      'fallback_used': (_entry.fallback_used | bool),
-      'vip_tcp_ok': (_entry.vip_tcp_ok | bool)
+      'connect_target': _entry.connect_target
       } ] }}"
   vars:
     _entry: "{{ _validate_entries_runtime[idx] }}"

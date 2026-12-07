@@ -359,9 +359,6 @@
                               {{ td_open() }}
                                 {% if h.validation_method | default('vip') == 'dns' %}
                                   {{ badge('DNS', 'warn') }}
-                                  {% if h.fallback_used | default(false) | bool %}
-                                    <div style="font-family:Arial,sans-serif;font-size:11px;color:#666666;">fallback (VIP inacessível)</div>
-                                  {% endif %}
                                 {% else %}
                                   {{ badge('VIP', 'gray') }}
                                 {% endif %}
