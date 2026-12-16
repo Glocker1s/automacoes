@@ -92,6 +92,7 @@
 <tr><td style="border-left:1px solid #d9d9d9;border-right:1px solid #d9d9d9;padding:12px 16px;font-family:Arial,sans-serif;font-size:13px;color:#111111;">
   <b>Ação:</b> {{ badge(action | upper,'blue') }} &nbsp;&nbsp; <b>Profile:</b> {{ code(ssm_database_key | default('—')) }} &nbsp;&nbsp;
   <b>Origem:</b> {{ code(ssm_source_env_effective | default('—')) }} &nbsp;&nbsp; <b>Destino(s):</b> {{ code(destinations | join(', ') if destinations else '—') }}
+  <div style="margin-top:7px;word-break:break-word;"><b>Motivo:</b> {{ (((ssm_execution_reason | default('', true) | string).split() | join(' ')) or '—') | e }}</div>
   <div style="margin-top:7px;"><b>Início:</b> {{ ssm_started_at | default('—') | e }} &nbsp;|&nbsp; <b>Fim:</b> {{ ssm_report_finished_at | default(ssm_report_end | default('—')) | e }} &nbsp;|&nbsp; <b>Duração:</b> {{ ssm_report_duration | default('—') | e }}<span style="color:#666666;"> &nbsp;({{ ssm_report_timezone | default('America/Sao_Paulo') | e }})</span></div>
 </td></tr>
 <tr><td style="padding-top:14px;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:collapse;"><tr>

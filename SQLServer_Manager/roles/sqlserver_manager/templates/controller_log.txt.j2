@@ -1,6 +1,7 @@
 SQL SERVER MANAGER | LOG CONTROLLER / CLEANUP
 Execução: {{ ssm_run_id }} / Job #{{ awx_job_id | default(tower_job_id | default('local')) }}
 Ação: {{ ssm_action_normalized | default(ssm_action) }} | Profile: {{ ssm_database_key }}
+Motivo: {{ ((ssm_execution_reason | default('', true) | string).split() | join(' ')) or '—' }}
 Início: {{ ssm_started_at | default('-') }} | Fim dos hosts: {{ ssm_report_end }} ({{ ssm_report_timezone | default('America/Sao_Paulo') }})
 Planejamento: {{ 'OK' if ssm_plan_ok | default(false) else 'FALHA' }}
 {{ ssm_plan_error | default('') }}

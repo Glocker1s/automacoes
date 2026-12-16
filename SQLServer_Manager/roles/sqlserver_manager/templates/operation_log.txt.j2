@@ -1,6 +1,7 @@
 SQL SERVER MANAGER | LOG DE {{ item.phase | upper }}
 Execução: {{ ssm_run_id }} / Job #{{ awx_job_id | default(tower_job_id | default('local')) }}
 Host: {{ item.host }} | Ambiente: {{ item.env }} | Base: {{ item.database }}
+Motivo: {{ ((ssm_execution_reason | default('', true) | string).split() | join(' ')) or '—' }}
 Status: {{ item.result.status }}
 Início: {{ item.result.started_at | default('-') }} | Fim: {{ item.result.finished_at | default('-') }} | Duração: {{ item.result.duration | default('-') }}
 Fuso dos horários da operação: {{ ssm_report_timezone | default('America/Sao_Paulo') }}

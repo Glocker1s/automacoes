@@ -8,6 +8,7 @@ ssm_target_envs: ''
 ssm_target_hosts: ''
 ssm_restore_backup_name: latest
 ssm_confirm_restore: 'nao'
+ssm_execution_reason: ""
 # Vazio usa profile/host (default técnico: promote).
 ssm_restore_mode: ''
 
