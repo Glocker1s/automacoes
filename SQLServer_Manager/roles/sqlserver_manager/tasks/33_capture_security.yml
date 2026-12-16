@@ -1,0 +1,35 @@
+---
+- name: Restore | Capturar segurança original
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_security }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Assert-Id $cfg.database $state.original_id
+          $desired = Snapshot $cfg.database
+          Assert-Security $desired $true
+          $state.desired = Pack $desired
+          Step "Segurança original capturada: $(@($desired.users).Count) usuários, $(@($desired.permissions).Count) permissões."
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+      CaptureSql: '{{ lookup(''file'', role_path ~ ''/files/sql/capture_security.sql'') }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Restore | Capturar segurança original
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Restore | Capturar segurança original
+    ssm_step_optional: false
+  when: ssm_step is not skipped

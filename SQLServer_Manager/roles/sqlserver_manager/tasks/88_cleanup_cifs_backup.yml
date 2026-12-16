@@ -1,0 +1,80 @@
+---
+- name: Inicializar cleanup CIFS
+  ansible.builtin.set_fact:
+    ssm_cleanup_result:
+      status: SKIPPED
+      error: 'Retenção habilitada, ação backup ou operações com falha.'
+    ssm_cleanup_requested: "{{ (ssm_cifs_effective | default({})).get('cleanup_backup_after_restore', ssm_cleanup_cifs_backup_after_restore) | bool }}"
+- name: Cleanup após sucesso de todos os hosts
+  when:
+    - ssm_cleanup_requested | bool
+    - not ssm_overall_failed | bool
+    - ssm_action_normalized in ['restore','sync']
+  block:
+    - name: Resolver referências efetivamente consumidas
+      ansible.builtin.set_fact:
+        ssm_cleanup_refs: "{{ ssm_report_rows | selectattr('phase','equalto','restore') | map(attribute='result.backup') | list }}"
+        ssm_cleanup_host: "{{ groups.ssm_restore_targets | first }}"
+    - name: Validar referência única e gerenciada
+      ansible.builtin.assert:
+        that:
+          - ssm_cleanup_refs | length > 0
+          - ssm_cleanup_refs | map(attribute='name') | unique | list | length == 1
+          - ssm_cleanup_refs | map(attribute='guid') | unique | list | length == 1
+          - ssm_cleanup_refs | map(attribute='bytes') | unique | list | length == 1
+          - ssm_cleanup_refs | selectattr('managed','equalto',true) | list | length == ssm_cleanup_refs | length
+        fail_msg: 'Cleanup bloqueado: backups distintos ou sem manifesto gerenciado.'
+    - name: Remover backup e marcador após todos os destinos
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_storage }}
+          {{ ssm_ps_locks }}
+          try {
+              Connect-Share
+              $expected = $cfg.cleanup_backup
+              $name = [string]$expected.name
+              Assert-BackupName $name
+              $guard = Open-BackupGuard $name
+              try {
+                  if (@(Get-ChildItem -LiteralPath $shareDir -Filter ($name + '.lease.*') -File).Count -gt 0) { throw 'Backup possui reservas ativas ou pendentes; cleanup bloqueado.' }
+              $manifest = Read-Manifest $name
+              if (-not $manifest -or $manifest.guid -cne $expected.guid -or [long]$manifest.bytes -ne [long]$expected.bytes) { throw 'Cleanup bloqueado: manifesto não corresponde ao backup consumido.' }
+              $file = Join-Path $shareDir $name
+              Assert-Size $file ([long]$manifest.bytes)
+              $marker = $file + '.ready.json'
+              # Só remove os dois arquivos exatos; nenhum wildcard. Sidecar permanece para evitar corrida de locks.
+              $Ansible.Changed = $true
+              Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+              Step "Backup consumido removido do CIFS: $name."
+              Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
+              Step 'Marcador .ready.json removido.'
+              } finally { $guard.Dispose() }
+              $result.status = 'SUCCESS'
+          } catch { $result.error = $_.Exception.Message } finally {
+              if ($script:shareDrive) { Remove-PSDrive -Name $script:shareDrive -Force -ErrorAction SilentlyContinue }
+              $Ansible.Result = $result
+          }
+        parameters:
+          StateJson: '{}'
+          ConfigJson: "{{ hostvars[ssm_cleanup_host].ssm_effective | combine({'cleanup_backup': ssm_cleanup_refs[0]}) | to_json }}"
+        sensitive_parameters:
+          - name: ShareCredential
+            username: "{{ (ssm_cifs_domain ~ ssm_windows_separator ~ hostvars[ssm_cleanup_host].ansible_user) if ssm_cifs_domain and ssm_windows_separator not in hostvars[ssm_cleanup_host].ansible_user and '@' not in hostvars[ssm_cleanup_host].ansible_user else hostvars[ssm_cleanup_host].ansible_user }}"
+            password: "{{ hostvars[ssm_cleanup_host].ansible_password }}"
+        error_action: stop
+        depth: 10
+      delegate_to: "{{ ssm_cleanup_host }}"
+      register: ssm_cleanup_exec
+      ignore_unreachable: true
+      no_log: true
+    - name: Registrar resultado do cleanup
+      ansible.builtin.set_fact:
+        ssm_cleanup_result: "{{ ssm_cleanup_exec.result | default({'status':'FAILED','error':'Falha de transporte no cleanup CIFS.'}, true) }}"
+  rescue:
+    - name: Registrar falha de cleanup sem invalidar restores concluídos
+      ansible.builtin.set_fact:
+        ssm_cleanup_result:
+          status: FAILED
+          error: 'Cleanup não concluído: verificar referência única, manifesto, permissões e conectividade SMB.'

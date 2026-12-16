@@ -1,0 +1,35 @@
+- name: Calcular status textual incluindo avisos
+  ansible.builtin.set_fact:
+    ssm_overall_status: "{{ 'FALHA' if ssm_overall_failed else ('SUCESSO COM AVISO' if ssm_cleanup_result.status == 'FAILED' or ssm_attachment_failed or (ssm_report_rows | map(attribute='result') | selectattr('warnings','defined') | map(attribute='warnings') | flatten | length > 0) else 'SUCESSO') }}"
+- name: Registrar fim da preparação do relatório
+  ansible.builtin.set_fact:
+    ssm_report_finished_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+- name: Formatar horário final e calcular duração total
+  ansible.builtin.set_fact:
+    ssm_report_finished_at: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_report_finished_epoch | int | string) ~ ' ' ~ ('+%d/%m/%Y %H:%M:%S' | quote)) }}"
+    ssm_report_duration_seconds: "{{ [0, (ssm_report_finished_epoch | int) - (ssm_started_epoch | int)] | max }}"
+- name: Formatar duração total
+  ansible.builtin.set_fact:
+    ssm_report_duration: "{{ '%02d:%02d:%02d' | format((ssm_report_duration_seconds | int) // 3600, ((ssm_report_duration_seconds | int) % 3600) // 60, (ssm_report_duration_seconds | int) % 60) }}"
+- name: Renderizar HTML
+  ansible.builtin.set_fact:
+    ssm_report_html: "{{ lookup('template', 'email_report.html.j2') }}"
+- name: Publicar relatório para workflow AAP
+  ansible.builtin.set_stats:
+    data:
+      send_mail_subject: "{{ ssm_report_subject_prefix }} - Job #{{ awx_job_id | default(tower_job_id | default('local')) }} - {{ ssm_overall_status }}"
+      send_mail_body: "{{ ssm_report_html }}"
+      send_mail_cifs: "{{ ssm_attachment_label }}"
+      send_mail_cifs_path: "{{ ssm_attachment_path }}"
+      send_mail_cifs_address: "{{ ssm_attachment_address }}"
+      cifs_workgroup: "{{ ssm_cifs_workgroup | default(cifs_workgroup | default('WORKGROUP', true), true) }}"
+      send_mail_attachments: "{{ ssm_attachment_names }}"
+      send_mail_cifs_remote_files: "{{ ssm_attachment_names }}"
+      ssm_cleanup_result: "{{ ssm_cleanup_result }}"
+      ssm_report_rows: "{{ ssm_report_rows }}"
+    per_host: false
+    aggregate: false
+- name: Falhar job após publicar relatório
+  ansible.builtin.fail:
+    msg: 'SQL Server Manager finalizado com falha. Verifique o relatório e os logs.'
+  when: ssm_overall_failed | bool

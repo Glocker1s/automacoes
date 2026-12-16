@@ -1,0 +1,281 @@
+---
+ssm_ps_entry: |
+  param(
+      [Parameter(Mandatory=$true)][string]$ConfigJson,
+      [Parameter(Mandatory=$true)][string]$StateJson,
+      [PSCredential]$ShareCredential,
+      [string]$CaptureSql = '',
+      [string]$PostSql = ''
+  )
+  $ErrorActionPreference = 'Stop'
+  $Ansible.Changed = $false
+  $cfg = ConvertFrom-Json -InputObject $ConfigJson
+  $state = ConvertFrom-Json -InputObject $StateJson
+  $result = [ordered]@{status='FAILED';error='';steps=@();warnings=@()}
+  $script:shareDrive = $null
+  $script:stageId = [int]$state.stage_id
+  $script:stagePaths = @($state.stage_paths)
+  $script:stageName = [string]$state.stage_name
+  $script:oldName = [string]$state.old_name
+  $script:released = [bool]$state.released
+  $script:restoreCreated = [bool]$state.restore_created
+  function Pack($Object) { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Object -Depth 40 -Compress))) }
+  function Unpack([string]$Value) { return (ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Value)))) }
+ssm_ps_basic: |
+  function Step([string]$Message) {
+      $result.steps += ('{0:HH:mm:ss} {1}' -f (Get-Date), $Message)
+  }
+  function Warn([string]$Message) { $result.warnings += $Message; Step "AVISO: $Message" }
+  function Id([string]$Name) {
+      if ([string]::IsNullOrWhiteSpace($Name) -or $Name.Length -gt 128) { throw 'Identificador SQL inválido.' }
+      return '[' + $Name.Replace(']', ']]') + ']'
+  }
+  function Lit([string]$Value) { return "N'" + $Value.Replace("'", "''") + "'" }
+ssm_ps_sql: |
+  function Sql([string]$Query, [string]$Database='master', [int]$Timeout=0, [switch]$LogMessages) {
+      if ($Timeout -le 0) { $Timeout = [int]$cfg.timeouts.query }
+      $params = @{
+          ServerInstance = [string]$cfg.connection_target
+          Database = $Database
+          Query = "SET NOCOUNT ON; SET XACT_ABORT ON;`n" + $Query
+          QueryTimeout = $Timeout
+          ConnectionTimeout = 30
+          AbortOnError = $true
+          DisableVariables = $true
+          DisableCommands = $true
+          MaxCharLength = 33554432
+          ErrorAction = 'Stop'
+      }
+      if ($cfg.trust_server_certificate) { $params.TrustServerCertificate = $true }
+      if ($LogMessages) {
+          Invoke-Sqlcmd @params -Verbose 4>&1 | ForEach-Object {
+              if ($_ -is [System.Management.Automation.VerboseRecord]) { Step ("SQL: " + $_.Message) }
+              else { $_ }
+          }
+      } else { Invoke-Sqlcmd @params }
+  }
+  function DbInfo([string]$Name) {
+      $n = Lit $Name
+      Sql "SELECT database_id, name, state_desc, user_access_desc, is_read_only, is_auto_update_stats_async_on, replica_id, is_published, is_subscribed, is_merge_published, is_distributor, is_trustworthy_on, is_db_chaining_on, containment, source_database_id FROM sys.databases WHERE name=$n;"
+  }
+  function IsNull($Value) { return ($null -eq $Value -or $Value -is [DBNull]) }
+  function Assert-Standalone($Info, [string]$Name) {
+      if ($null -eq $Info -or $Info.database_id -le 4 -or $Info.is_distributor -or -not (IsNull $Info.source_database_id)) { throw "Base inválida, ausente, sistema ou snapshot: $Name" }
+      if (-not (IsNull $Info.replica_id) -or $Info.is_published -or $Info.is_subscribed -or $Info.is_merge_published) { throw "AG/replicação não suportados neste destino: $Name" }
+      $mirror = @(Sql "SELECT mirroring_guid FROM sys.database_mirroring WHERE database_id=$($Info.database_id) AND mirroring_guid IS NOT NULL;")
+      if ($mirror.Count -gt 0) { throw "Mirroring não suportado: $Name" }
+  }
+  function Assert-Target($Info, [string]$Name) {
+      Assert-Standalone $Info $Name
+      if ($Info.state_desc -ne 'ONLINE' -or $Info.user_access_desc -ne 'MULTI_USER' -or $Info.is_read_only) { throw "A base original deve estar ONLINE, MULTI_USER e READ_WRITE: $Name" }
+      if ($Info.is_trustworthy_on -or $Info.is_db_chaining_on -or $Info.containment -ne 0) { throw "Configuração de segurança avançada não suportada: $Name" }
+  }
+  function Connect-Sql {
+      Import-Module SqlServer -ErrorAction Stop
+      $cmd = Get-Command Invoke-Sqlcmd -ErrorAction Stop
+      if ($cfg.trust_server_certificate -and -not $cmd.Parameters.ContainsKey('TrustServerCertificate')) { throw 'Módulo SqlServer sem suporte a TrustServerCertificate.' }
+      $identity = Sql "SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')) AS ServerName, CONVERT(nvarchar(128), SERVERPROPERTY('ComputerNamePhysicalNetBIOS')) AS PhysicalHost, COALESCE(CONVERT(nvarchar(128), SERVERPROPERTY('InstanceName')), 'MSSQLSERVER') AS InstanceName, CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) AS MajorVersion, IS_SRVROLEMEMBER('sysadmin') AS IsAdmin, CONVERT(nvarchar(4000),SERVERPROPERTY('InstanceDefaultDataPath')) AS DataPath, CONVERT(nvarchar(4000),SERVERPROPERTY('InstanceDefaultLogPath')) AS LogPath, (SELECT value_in_use FROM sys.configurations WHERE name='cross db ownership chaining') AS CrossDbChaining;"
+      if ($identity.IsAdmin -ne 1) { throw 'A V2 exige conexão sysadmin para visibilidade integral de metadados e operações administrativas.' }
+      if ($identity.MajorVersion -lt 14) { throw 'V2: SQL Server 2017 ou superior.' }
+      if ($identity.PhysicalHost -ine $env:COMPUTERNAME -or $identity.InstanceName -ine $cfg.instance) { throw 'A conexão SQL não corresponde ao host físico/instância configurados.' }
+      $script:serverIdentity = $identity
+  }
+ssm_ps_storage: |
+  function Connect-Share {
+      if (-not $ShareCredential -or [string]::IsNullOrWhiteSpace($ShareCredential.UserName) -or $ShareCredential.Password.Length -eq 0) { throw 'Credencial SMB obrigatória.' }
+      # Separar autenticação SMB (catálogo/transferência) do acesso nativo da conta SQL.
+      $root = [string]$cfg.cifs.share_root
+      if ($root -notmatch '^\\\\[^\\/]+\\[^\\/]+\\?$') { throw 'share_root deve ser UNC no formato \\servidor\share.' }
+      $sub = [string]$cfg.cifs.subpath
+      if ($sub -notmatch '^[A-Za-z0-9_.-]+(\\[A-Za-z0-9_.-]+)*$' -or @($sub.Split('\') | Where-Object { $_ -in @('.','..') }).Count -gt 0) { throw 'Subpath CIFS inválido.' }
+      foreach ($component in @($cfg.key,$cfg.source_env,$cfg.source_name)) {
+          if ([string]$component -notmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*$') { throw 'Identificador de catálogo inválido.' }
+      }
+      $relative = "$sub\$($cfg.key)\$($cfg.source_env)\$($cfg.source_name)"
+      $script:uncDir = $root.TrimEnd('\') + '\' + $relative
+      $script:shareDrive = 'SSM' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+      New-PSDrive -Name $shareDrive -PSProvider FileSystem -Root $root -Credential $ShareCredential -ErrorAction Stop -Scope Script | Out-Null
+      $script:shareDir = "${shareDrive}:\$relative"
+      Step 'Conexão SMB para catálogo estabelecida.'
+  }
+  function Ensure-LocalDir([string]$Path) {
+      if ($Path -notmatch '^[A-Za-z]:\\' -or $Path.Contains('..')) { throw 'Diretório local inválido.' }
+      if (-not (Test-Path -LiteralPath $Path -PathType Container)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+  }
+  function Assert-BackupName([string]$Name) {
+      if ($Name -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*\.bak$' -or $Name.Length -gt 160 -or $Name.Contains('..')) { throw 'Nome de backup inválido.' }
+  }
+  function Header([string]$Path) {
+      $rows = @(Sql "RESTORE HEADERONLY FROM DISK=$(Lit $Path);" 'master' $cfg.timeouts.restore)
+      if ($rows.Count -ne 1 -or $rows[0].BackupType -ne 1 -or $rows[0].Position -ne 1 -or $rows[0].IsDamaged) { throw 'Esperado um único conjunto FULL íntegro, posição 1.' }
+      if (IsNull $rows[0].BackupSetGUID) { throw 'Backup sem identificador válido.' }
+      return $rows[0]
+  }
+  function Verify-Backup([string]$Path, $HeaderRow) {
+      $opt = if ($HeaderRow.HasBackupChecksums) { ', CHECKSUM' } else { '' }
+      Sql "RESTORE VERIFYONLY FROM DISK=$(Lit $Path) WITH FILE=1$opt;" 'master' $cfg.timeouts.restore | Out-Null
+      if (-not $HeaderRow.HasBackupChecksums) { Warn 'Backup sem checksum: VERIFYONLY não valida checksums do backup.' }
+  }
+  function BackupMetadata([string]$Name, $HeaderRow, [long]$Bytes) {
+      return [ordered]@{ name=$Name; database=[string]$HeaderRow.DatabaseName; server=[string]$HeaderRow.ServerName; guid=[string]$HeaderRow.BackupSetGUID; bytes=$Bytes; checksum=[bool]$HeaderRow.HasBackupChecksums; copy_only=[bool]$HeaderRow.IsCopyOnly; published_utc=[DateTime]::UtcNow.ToString('o'); source_name=[string]$cfg.source_name }
+  }
+  function Read-Manifest([string]$Name) {
+      $p = Join-Path $shareDir ($Name + '.ready.json')
+      if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+      $m = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+      if ($m.name -cne $Name -or $m.source_name -cne $cfg.source_name -or $m.database -cne $cfg.source_database -or -not $m.guid -or [long]$m.bytes -le 0) { throw 'Manifesto de backup incompatível.' }
+      return $m
+  }
+  function Assert-Size([string]$Path, [long]$Bytes) {
+      if ((Get-Item -LiteralPath $Path).Length -ne $Bytes -or $Bytes -le 0) { throw 'Tamanho do arquivo de backup inconsistente.' }
+  }
+  function Copy-Backup([string]$Source, [string]$Destination, [long]$Bytes) {
+      if (Test-Path -LiteralPath $Destination) { throw 'Arquivo de destino já existe; não será sobrescrito.' }
+      # Copy-Item é síncrono; limite efetivo é WinRM/AAP. Cronometra e registra a duração.
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      Copy-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+      Assert-Size $Destination $Bytes
+      if ($watch.Elapsed.TotalSeconds -gt $cfg.timeouts.transfer) { Warn 'Transferência excedeu o tempo de referência configurado (não é timeout de cancelamento).' }
+      Step "Transferência SMB concluída ($Bytes bytes; $([int]$watch.Elapsed.TotalSeconds)s)."
+  }
+ssm_ps_locks: |
+  function Lock-DatabasePath {
+      $sha = [Security.Cryptography.SHA256]::Create()
+      try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($serverIdentity.InstanceName + '|' + $cfg.database).ToUpperInvariant()))).Replace('-','') } finally { $sha.Dispose() }
+      $dir = Join-Path $env:ProgramData 'SQLServer_Manager\locks'
+      if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      return (Join-Path $dir ($hash + '.lock'))
+  }
+  function Acquire-DatabaseLock {
+      $state.lock_path = Lock-DatabasePath
+      $file = $null
+      try {
+          $file = [IO.File]::Open($state.lock_path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+          $state.lock_acquired = $true
+          $bytes = [Text.Encoding]::UTF8.GetBytes([string]$state.token)
+          $file.Write($bytes,0,$bytes.Length)
+          $file.Flush()
+      } catch { throw 'Lock da base indisponível ou incompleto. Não remover sem verificar jobs e SQL em execução.' }
+      finally { if ($file) { $file.Dispose() } }
+      Step 'Lock exclusivo da base adquirido.'
+  }
+  function Assert-DatabaseLock {
+      if (-not $state.lock_acquired -or $state.lock_path -ne (Lock-DatabasePath) -or -not (Test-Path -LiteralPath $state.lock_path -PathType Leaf) -or [IO.File]::ReadAllText($state.lock_path) -cne $state.token) { throw 'Lock da base ausente ou pertencente a outra execução.' }
+  }
+  function Release-DatabaseLock {
+      Assert-DatabaseLock
+      Remove-Item -LiteralPath $state.lock_path -ErrorAction Stop
+      $state.lock_acquired = $false
+      Step 'Lock da base liberado.'
+  }
+  # Guard exclusivo de curta duração; reservas persistentes permitem leitores paralelos.
+  function Open-BackupGuard([string]$Name) {
+      Assert-BackupName $Name
+      $path = "$uncDir\$Name.lock"
+      for ($i=0; $i -lt 20; $i++) {
+          try { return [IO.File]::Open($path,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
+          catch [IO.IOException] { Start-Sleep -Milliseconds 250 }
+      }
+      throw 'Guard SMB indisponível; verificar concorrência ou credencial.'
+  }
+  function Reserve-Backup([string]$Name) {
+      $guard = Open-BackupGuard $Name
+      try {
+          if (-not (Test-Path -LiteralPath (Join-Path $shareDir $Name) -PathType Leaf)) { throw 'Backup não existe no CIFS.' }
+          $reservation = Join-Path $shareDir ($Name + '.lease.' + $state.token)
+          if (Test-Path -LiteralPath $reservation) { throw 'Reserva já existe.' }
+          New-Item -ItemType File -Path $reservation -ErrorAction Stop | Out-Null
+          $state.lease_name = $Name
+          $state.lease_acquired = $true
+      } finally { $guard.Dispose() }
+      Step 'Reserva do backup compartilhado adquirida.'
+  }
+  function Assert-BackupReservation {
+      Assert-BackupName $state.lease_name
+      if (-not $state.lease_acquired -or -not (Test-Path -LiteralPath (Join-Path $shareDir ($state.lease_name + '.lease.' + $state.token)) -PathType Leaf)) { throw 'Reserva SMB não encontrada.' }
+  }
+  function Release-BackupReservation {
+      Assert-BackupReservation
+      $guard = Open-BackupGuard $state.lease_name
+      try {
+          Remove-Item -LiteralPath (Join-Path $shareDir ($state.lease_name + '.lease.' + $state.token)) -ErrorAction Stop
+          $state.lease_acquired = $false
+      } finally { $guard.Dispose() }
+      Step 'Reserva do backup compartilhado liberada.'
+  }
+ssm_ps_security: |
+  function Snapshot([string]$Database) {
+      $row = Sql $CaptureSql $Database
+      if ($null -eq $row -or [string]::IsNullOrWhiteSpace($row.JsonData)) { throw 'Captura de segurança vazia.' }
+      $s = ConvertFrom-Json -InputObject $row.JsonData
+      foreach ($field in @('users','roles','members','schemas','objects','permissions','system_permissions','unsupported')) {
+          if ($null -eq $s.$field) { throw "Captura incompleta: $field" }
+      }
+      return $s
+  }
+  function Assert-Security($Snapshot, [bool]$IsDestination) {
+      if (@($Snapshot.unsupported).Count -gt 0) {
+          $issues = @($Snapshot.unsupported | Select-Object -First 10 | ForEach-Object { "$($_.feature):$($_.detail)" })
+          throw ('Segurança fora do escopo V2: ' + ($issues -join '; '))
+      }
+      if ($IsDestination -and -not $Snapshot.owner_login) { throw 'Owner original não possui login válido.' }
+      foreach ($u in $Snapshot.users) {
+          if ($IsDestination -and -not $u.login_name) { throw "Usuário original sem login mapeado: $($u.name)." }
+          if ($u.type -notin @('S','U','G')) { throw 'Tipo de usuário não suportado.' }
+      }
+      # Permissoes sobre objetos internos e principais protegidos sao somente comparadas.
+      # Principais customizados serao recriados: nao permitir perder seus grants internos.
+      $customNames = @($Snapshot.users | ForEach-Object { $_.name }) + @($Snapshot.roles | ForEach-Object { $_.name })
+      foreach ($p in $Snapshot.system_permissions) {
+          if (-not $p.grantee -or $p.grantor -cne 'dbo' -or $p.state -notin @('G','D','W','R') -or $p.permission_name -notmatch '^[A-Z][A-Z ]*$') {
+              throw "Metadados de permissao interna nao suportados: principal=$($p.grantee); permissao=$($p.permission_name); major_id=$($p.major_id)."
+          }
+          if ($p.grantee -cin $customNames) {
+              throw "Permissao em objeto interno de principal customizado nao suportada: principal=$($p.grantee); permissao=$($p.permission_name); major_id=$($p.major_id)."
+          }
+          if (-not (($p.class -eq 1 -and $p.major_id -lt 0) -or ($p.class -eq 0 -and $p.major_id -eq 0 -and $p.minor_id -eq 0 -and $p.grantee -in @('dbo','INFORMATION_SCHEMA','sys')))) {
+              throw "Permissao de principal protegido fora do escopo: principal=$($p.grantee); classe=$($p.class); major_id=$($p.major_id)."
+          }
+      }
+      foreach ($p in $Snapshot.permissions) {
+          if (-not $p.grantee -or $p.grantor -cne 'dbo' -or $p.state -notin @('G','D','W','R') -or $p.permission_name -notmatch '^[A-Z][A-Z ]*$') { throw 'Permissão não suportada ou metadados incompletos.' }
+          if ($p.class -notin @(0,1,3) -or ($p.class -in @(1,3) -and -not $p.schema_name) -or ($p.class -eq 1 -and -not $p.object_name) -or ($p.minor_id -ne 0 -and -not $p.column_name) -or ($p.state -eq 'R' -and -not $p.column_name)) { throw "Securable ou estado de permissão não suportado: principal=$($p.grantee); classe=$($p.class); estado=$($p.state); permissao=$($p.permission_name); schema=$($p.schema_name); objeto=$($p.object_name); coluna=$($p.column_name)." }
+      }
+      foreach ($r in @($Snapshot.roles)+@($Snapshot.schemas)+@($Snapshot.objects)) { if (-not $r.owner_name) { throw 'Ownership sem principal correspondente.' } }
+  }
+  function Compare-Section($Expected, $Actual, [string]$Name) {
+      $left = @($Expected | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 10 } | Sort-Object -CaseSensitive)
+      $right = @($Actual | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 10 } | Sort-Object -CaseSensitive)
+      if ($left.Count -ne $right.Count) { throw "Divergência de segurança ($Name): esperado=$($left.Count), atual=$($right.Count)." }
+      for ($i=0; $i -lt $left.Count; $i++) {
+          if ($left[$i] -cne $right[$i]) { throw "Divergência de segurança ($Name), registro $($i+1)." }
+      }
+  }
+  function Validate-Snapshot($Expected, $Actual) {
+      Assert-Security $Actual $true
+      if ($Expected.owner_login -cne $Actual.owner_login -or $Expected.owner_sid -cne $Actual.owner_sid) { throw 'Owner da base divergente.' }
+      foreach ($field in @('users','roles','members','schemas','objects','permissions','system_permissions')) { Compare-Section $Expected.$field $Actual.$field $field }
+  }
+ssm_ps_identity: |
+  function DbById([int]$DatabaseId) {
+      Sql "SELECT database_id,name,state_desc,user_access_desc,is_auto_update_stats_async_on FROM sys.databases WHERE database_id=$DatabaseId;"
+  }
+  function Assert-Id([string]$Name, [int]$ExpectedId) {
+      $d = DbInfo $Name
+      if ($null -eq $d -or $d.database_id -ne $ExpectedId) { throw "Identidade da base mudou: $Name" }
+  }
+ssm_ps_finish: |
+  $result.status = 'SUCCESS'
+  } catch {
+      $result.status = 'FAILED'
+      $result.error = $_.Exception.Message
+  } finally {
+      $state.stage_id = $script:stageId
+      $state.stage_paths = @($script:stagePaths)
+      $state.stage_name = $script:stageName
+      $state.old_name = $script:oldName
+      $state.restore_created = $script:restoreCreated
+      $state.released = $script:released
+      if ($script:shareDrive) { Remove-PSDrive -Name $script:shareDrive -Force -ErrorAction SilentlyContinue }
+      $Ansible.Result = @{report=$result;state=$state}
+  }

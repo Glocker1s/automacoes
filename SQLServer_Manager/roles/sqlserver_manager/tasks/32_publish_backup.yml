@@ -1,0 +1,59 @@
+---
+- name: Backup | Publicar arquivo e manifesto no CIFS
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_storage }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Connect-Share
+          $name = [string]$state.name
+          $shareFile = Join-Path $shareDir $name
+          $h = Unpack $state.backup_meta
+          if ($cfg.backup.storage_mode -eq 'local') {
+              $bytes = (Get-Item -LiteralPath $state.local_artifact).Length
+              $partial = $shareFile + '.partial'
+              Copy-Backup $state.local_artifact $partial $bytes
+              Move-Item -LiteralPath $partial -Destination $shareFile -ErrorAction Stop
+          } else { $bytes = (Get-Item -LiteralPath $shareFile).Length }
+          Assert-Size $shareFile $bytes
+          $meta = BackupMetadata $name $h $bytes
+          # Publicação atômica do marcador: latest/sync só consomem backup completo.
+          $marker = $shareFile + '.ready.json'
+          $tmp = $marker + '.partial'
+          # Criar o arquivo antes de Set-Content para evitar resolução duplicada do PSDrive.
+          New-Item -ItemType File -Path $tmp -ErrorAction Stop | Out-Null
+          $meta | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmp -Encoding UTF8
+          Move-Item -LiteralPath $tmp -Destination $marker -ErrorAction Stop
+          $result.backup = $meta
+          $result.backup.storage_mode = $cfg.backup.storage_mode
+          $result.backup.physical_host = [string]$serverIdentity.PhysicalHost
+          $result.backup.instance = [string]$serverIdentity.InstanceName
+          $result.backup.unc = "$uncDir\$name"
+          Step "Backup publicado: $name."
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+    sensitive_parameters:
+      - name: ShareCredential
+        username: >-
+          {{ (ssm_cifs_domain ~ ssm_windows_separator ~ ansible_user) if ssm_cifs_domain and ssm_windows_separator not in ansible_user and '@' not in ansible_user else ansible_user }}
+        password: '{{ ansible_password }}'
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Backup | Publicar arquivo e manifesto no CIFS
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Backup | Publicar arquivo e manifesto no CIFS
+    ssm_step_optional: false
+  when: ssm_step is not skipped

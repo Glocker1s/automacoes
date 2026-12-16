@@ -1,0 +1,49 @@
+---
+- name: SQL Server Manager | Controller
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.include_role:
+        name: sqlserver_manager
+      vars:
+        ssm_phase: controller
+
+- name: SQL Server Manager | Backup origem
+  hosts: ssm_source_targets
+  gather_facts: false
+  tasks:
+    - ansible.builtin.include_role:
+        name: sqlserver_manager
+      vars:
+        ssm_phase: backup
+      when: hostvars['localhost'].ssm_plan_ok | default(false)
+
+- name: SQL Server Manager | Barreira pós-backup
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Verificar resultado do backup
+      ansible.builtin.set_fact:
+        ssm_sync_ready: "{{ ssm_plan_ok | default(false) and (ssm_action_normalized != 'sync' or (groups.get('ssm_source_targets', []) | length == 1 and hostvars[groups['ssm_source_targets'][0]].ssm_result.status | default('FAILED') == 'SUCCESS')) }}"
+      when: ssm_plan_ok | default(false)
+
+- name: SQL Server Manager | Restore destinos
+  hosts: ssm_restore_targets
+  gather_facts: false
+  # Limita concorrência inclusive quando vários destinos usam o mesmo storage.
+  serial: "{{ hostvars['localhost'].ssm_parallel_effective | default(1) }}"
+  tasks:
+    - ansible.builtin.include_role:
+        name: sqlserver_manager
+      vars:
+        ssm_phase: restore
+      when: hostvars['localhost'].ssm_sync_ready | default(false)
+
+- name: SQL Server Manager | Report
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.include_role:
+        name: sqlserver_manager
+      vars:
+        ssm_phase: report

@@ -1,0 +1,319 @@
+---
+- name: Restore | Registrar horário inicial
+  ansible.builtin.set_fact:
+    ssm_activity_started_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+- name: Restore | Formatar horário inicial
+  ansible.builtin.set_fact:
+    ssm_activity_started_at: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_activity_started_epoch | int | string) ~ ' ' ~ ('+%d/%m/%Y %H:%M:%S' | quote)) }}"
+- name: Restore | Bloco controlado
+  block:
+    - name: Restore | Resolver configuração
+      ansible.builtin.include_tasks: 30_effective_config.yml
+    - name: Restore | Inicializar operação
+      ansible.builtin.include_tasks: 31_initialize_operation.yml
+    - name: Restore | Validar destino e nomes reservados
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_identity }}
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              if (-not $cfg.restore.staging_isolation_confirmed) { throw 'Confirme isolamento operacional da auxiliar no profile antes de restaurar dados/segurança de PRD.' }
+              if ([int]$serverIdentity.CrossDbChaining -ne 0) { throw 'Cross-database ownership chaining habilitado na instância; fora do escopo V2.' }
+              # A confirmação cobre acesso privilegiado, jobs, conexões pelo nome auxiliar e autorização dos dados.
+              $original = DbInfo $cfg.database
+              Assert-Target $original $cfg.database
+              $script:stageName = $cfg.database + $(if ($cfg.restore.mode -eq 'promote') { $cfg.suffixes.temp } else { $cfg.suffixes.new })
+              $script:oldName = $cfg.database + $cfg.suffixes.old
+              $script:stageId = 0
+              $state.original_id = [int]$original.database_id
+              $script:stagePaths = @()
+              foreach ($n in @($cfg.database,$stageName,$oldName)) { Id $n | Out-Null }
+              if ($stageName -ieq $cfg.database -or $oldName -ieq $cfg.database -or $oldName -ieq $stageName) { throw 'Nomes de bancos colidem.' }
+              foreach ($suffix in @($cfg.suffixes.temp,$cfg.suffixes.new,$cfg.suffixes.old)) { if ($suffix -notmatch '^_[A-Za-z0-9_]+$' -or $cfg.database.EndsWith($suffix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Sufixo inválido ou base original já usa nome reservado.' } }
+              # Apenas o nome auxiliar do modo selecionado será removido, depois de validar o backup.
+              if ($stageName -ieq $cfg.source_database -and $cfg.source_instance -ieq $cfg.instance -and $cfg.source_name -ieq $cfg.host_name) { throw 'Nome auxiliar coincide com a origem.' }
+              Step "Destino validado; auxiliar: $stageName."
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+        error_action: stop
+        depth: 10
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Restore | Validar destino e nomes reservados
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Restore | Validar destino e nomes reservados
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Masking | Validar configuração
+      ansible.builtin.assert:
+        that:
+          - ssm_effective.masking.enabled is boolean
+          - ssm_effective.masking.run_on_envs is sequence and ssm_effective.masking.run_on_envs is not string and ssm_effective.masking.run_on_envs is not mapping
+          - ssm_effective.masking.protected_envs is sequence and ssm_effective.masking.protected_envs is not string and ssm_effective.masking.protected_envs is not mapping
+          - ssm_effective.masking.scripts is sequence and ssm_effective.masking.scripts is not string and ssm_effective.masking.scripts is not mapping
+          - not ssm_effective.masking.enabled or ssm_effective.masking.run_on_envs | length > 0
+        fail_msg: 'Configuração de masking inválida; quando habilitado, informe run_on_envs explicitamente.'
+    - name: Masking | Bloquear ambiente protegido
+      ansible.builtin.assert:
+        that:
+          - ssm_effective.env | lower not in ((ssm_protected_envs + ['prd', 'prod', 'production'] + (ssm_effective.masking.protected_envs | list)) | map('string') | map('lower') | list)
+        fail_msg: 'Masking habilitado em ambiente protegido. Restore bloqueado antes de alterar a auxiliar.'
+      when: ssm_effective.masking.enabled
+    - name: Masking | Resolver aplicabilidade
+      ansible.builtin.set_fact:
+        ssm_masking_applicable: "{{ ssm_effective.masking.enabled and ssm_effective.env | lower in (ssm_effective.masking.run_on_envs | map('string') | map('lower') | list) }}"
+    - name: Masking | Validar lista de scripts
+      ansible.builtin.assert:
+        that:
+          - ssm_effective.masking.scripts | length > 0
+          - ssm_effective.masking.scripts | unique | list | length == ssm_effective.masking.scripts | length
+        fail_msg: 'Masking habilitado para este destino sem scripts configurados.'
+      when: ssm_masking_applicable | bool
+    - name: Masking | Validar nomes dos scripts
+      ansible.builtin.assert:
+        that: item is string and item is match('^[A-Za-z0-9_-]+[.]sql$')
+      loop: '{{ ssm_effective.masking.scripts if ssm_masking_applicable | bool else [] }}'
+    - name: Restore | Validar lista de SQL opcionais
+      ansible.builtin.assert:
+        that:
+          - ssm_effective.restore.post_restore_sql_files is not mapping
+          - ssm_effective.restore.post_restore_sql_files | unique | list | length == ssm_effective.restore.post_restore_sql_files | length
+    - name: Restore | Validar nomes de SQL opcionais
+      ansible.builtin.assert:
+        that: item is string and item is match('^[A-Za-z0-9_-]+[.]sql$')
+      loop: '{{ ssm_effective.restore.post_restore_sql_files }}'
+    - name: Restore | Registrar scripts planejados
+      ansible.builtin.set_fact:
+        ssm_result: "{{ ssm_result | combine({'script_plan': [], 'script_results': []}) }}"
+    - name: Masking | Registrar scripts planejados
+      ansible.builtin.set_fact:
+        ssm_result: "{{ ssm_result | combine({'script_plan': ssm_result.script_plan + [{'category':'MASKING','file':item}]}) }}"
+      loop: '{{ ssm_effective.masking.scripts if ssm_masking_applicable | bool else [] }}'
+    - name: Restore | Registrar SQLs planejados
+      ansible.builtin.set_fact:
+        ssm_result: "{{ ssm_result | combine({'script_plan': ssm_result.script_plan + [{'category':'POS_RESTORE','file':item}]}) }}"
+      loop: '{{ ssm_effective.restore.post_restore_sql_files }}'
+    - name: Restore | Validar existência e conteúdo de scripts SQL
+      ansible.builtin.assert:
+        that:
+          - ssm_script_content | trim | length > 0
+          - ssm_script_content is not regex('(?im)^\\s*(GO\\b|USE\\b|:|!!)','search')
+        fail_msg: 'Script ausente, vazio ou com GO/USE/sqlcmd. Verifique os scripts planejados.'
+      vars:
+        ssm_script_content: "{{ lookup('file', (role_path ~ '/files/masking/' if item.category == 'MASKING' else playbook_dir ~ '/queries/post_restore/') ~ item.file) }}"
+      loop: '{{ ssm_result.script_plan }}'
+      loop_control:
+        label: '{{ item.category }} / {{ item.file }}'
+      no_log: true
+    - name: Restore | Capturar segurança
+      ansible.builtin.include_tasks: 33_capture_security.yml
+    - name: Restore | Resolver backup
+      ansible.builtin.include_tasks: 34_resolve_restore_backup.yml
+    - name: Restore | Preparar MOVE
+      ansible.builtin.include_tasks: 35_prepare_restore.yml
+    - name: Restore | Excluir auxiliar anterior e executar RESTORE DATABASE
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_storage }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_identity }}
+          function Remove-PreviousStage([string]$Name) {
+              $previous = DbInfo $Name
+              if (-not $previous) { return }
+              if ($Name -ine $stageName -or $Name -ieq $cfg.database -or $Name -ieq $oldName) { throw 'Nome de auxiliar inválido para exclusão.' }
+              Assert-Standalone $previous $Name
+              if ($previous.state_desc -notin @('ONLINE','OFFLINE','RESTORING')) { throw "Auxiliar em estado não suportado para exclusão automática: $($previous.state_desc)." }
+              $q = [int]$cfg.timeouts.promote
+              $id = [int]$previous.database_id
+              Assert-Id $Name $id
+              $Ansible.Changed = $true
+              try {
+                  if ($previous.state_desc -eq 'OFFLINE') { Sql "ALTER DATABASE $(Id $Name) SET ONLINE;" 'master' $q | Out-Null }
+                  Assert-Id $Name $id
+                  if ($previous.state_desc -eq 'RESTORING') {
+                      Sql "DROP DATABASE $(Id $Name);" 'master' $q | Out-Null
+                  } else {
+                      Sql "ALTER DATABASE $(Id $Name) SET AUTO_UPDATE_STATISTICS_ASYNC OFF; ALTER DATABASE $(Id $Name) SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $(Id $Name);" 'master' $q | Out-Null
+                  }
+                  Step "Auxiliar anterior excluída: $Name."
+              } catch {
+                  $still = DbInfo $Name
+                  if ($still -and $still.database_id -eq $id -and $still.state_desc -eq 'ONLINE') {
+                      try { Sql "ALTER DATABASE $(Id $Name) SET OFFLINE WITH ROLLBACK IMMEDIATE;" 'master' $q | Out-Null } catch { Warn 'Não foi possível isolar a auxiliar anterior; DBA deve intervir.' }
+                  }
+                  throw
+              }
+          }
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              Connect-Share
+              Assert-BackupReservation
+              Assert-Id $cfg.database $state.original_id
+              $h = Header $state.backup_path
+              if ([string]$h.BackupSetGUID -cne (Unpack $state.backup_meta).BackupSetGUID) { throw 'Identidade do backup mudou.' }
+              foreach ($physicalPath in $state.stage_paths) {
+                  if (Test-Path -LiteralPath $physicalPath) { throw 'Colisão de arquivo físico antes do restore; auxiliar anterior preservada.' }
+              }
+              Remove-PreviousStage $stageName
+              if (DbInfo $stageName) { throw 'Nome auxiliar continua ocupado; restore bloqueado.' }
+              $script:restoreCreated = $true
+              $Ansible.Changed = $true
+              Sql "RESTORE DATABASE $(Id $stageName) FROM DISK=$(Lit $state.backup_path) WITH FILE=1, $($state.move_sql), RECOVERY, RESTRICTED_USER, STOP_ON_ERROR, STATS=10$($state.checksum);" 'master' $cfg.timeouts.restore -LogMessages | Out-Null
+              $stage = DbInfo $stageName
+              if ($null -eq $stage -or $stage.state_desc -ne 'ONLINE' -or $stage.user_access_desc -ne 'RESTRICTED_USER') { throw 'Auxiliar não está ONLINE/RESTRICTED_USER.' }
+              $script:stageId = [int]$stage.database_id
+              Assert-Standalone $stage $stageName
+              if ($stage.is_read_only -or $stage.is_trustworthy_on -or $stage.is_db_chaining_on -or $stage.containment -ne 0) { throw 'Configuração da auxiliar fora do escopo de segurança V1.' }
+              Step "Restore nativo concluído em $stageName (RESTRICTED_USER)."
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+        error_action: stop
+        depth: 10
+        sensitive_parameters:
+          - name: ShareCredential
+            username: >-
+              {{ (ssm_cifs_domain ~ ssm_windows_separator ~ ansible_user) if ssm_cifs_domain and ssm_windows_separator not in ansible_user and '@' not in ansible_user else ansible_user }}
+            password: '{{ ansible_password }}'
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Restore | Excluir auxiliar anterior e executar RESTORE DATABASE
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Restore | Excluir auxiliar anterior e executar RESTORE DATABASE
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Restore | Reaplicar segurança
+      ansible.builtin.include_tasks: 36_apply_security.yml
+    - name: Restore | Executar masking
+      ansible.builtin.include_tasks: 42_post_restore.yml
+      vars:
+        ssm_script_category: MASKING
+        ssm_script_directory: '{{ role_path }}/files/masking'
+      loop: '{{ ssm_effective.masking.scripts if ssm_masking_applicable | bool else [] }}'
+      loop_control:
+        loop_var: ssm_post_file
+        label: '{{ ssm_post_file }}'
+    - name: Restore | Executar pós-restore
+      ansible.builtin.include_tasks: 42_post_restore.yml
+      vars:
+        ssm_script_category: POS_RESTORE
+        ssm_script_directory: '{{ playbook_dir }}/queries/post_restore'
+      loop: '{{ ssm_effective.restore.post_restore_sql_files }}'
+      loop_control:
+        loop_var: ssm_post_file
+        label: '{{ ssm_post_file }}'
+    - name: Restore | Verificar integridade DBCC CHECKDB
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_identity }}
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              Assert-Id $stageName $state.stage_id
+              if ($cfg.restore.dbcc_checkdb) {
+                  Step 'Executar DBCC CHECKDB (PHYSICAL_ONLY).'
+                  Sql "DBCC CHECKDB ($(Lit $stageName)) WITH PHYSICAL_ONLY, NO_INFOMSGS, ALL_ERRORMSGS;" 'master' $cfg.timeouts.restore | Out-Null
+              } else { Warn 'DBCC CHECKDB desabilitado por configuração.' }
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+        error_action: stop
+        depth: 10
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Restore | Verificar integridade DBCC CHECKDB
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Restore | Verificar integridade DBCC CHECKDB
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Restore | Validar permissões e SIDs
+      ansible.builtin.include_tasks: 37_validate_security.yml
+    - name: Restore | Promote ou restore_only
+      ansible.builtin.include_tasks: 46_promote_database.yml
+    - name: Restore | Validar base final
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_security }}
+          {{ ssm_ps_identity }}
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              Assert-Id $state.final_database $state.stage_id
+              $final = DbInfo $state.final_database
+              if ($final.state_desc -ne 'ONLINE' -or $final.user_access_desc -ne 'MULTI_USER') { throw 'Estado final inesperado.' }
+              Validate-Snapshot (Unpack $state.expected) (Snapshot $state.final_database)
+              Step 'Validação final de segurança aprovada.'
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+          CaptureSql: '{{ lookup(''file'', role_path ~ ''/files/sql/capture_security.sql'') }}'
+        error_action: stop
+        depth: 10
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Restore | Validar base final
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Restore | Validar base final
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Restore | Remover cópia local do .bak
+      ansible.windows.win_file:
+        path: '{{ ssm_state.local_artifact }}'
+        state: absent
+      register: ssm_local_cleanup
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - ssm_effective.restore.cleanup_local | bool
+        - ssm_state.local_artifact | length > 0
+    - name: Restore | Registrar cleanup local
+      ansible.builtin.set_fact:
+        ssm_result: >-
+          {{ ssm_result | combine({'steps':ssm_result.steps + (['Cópia local do backup removida.'] if not (ssm_local_cleanup.failed | default(false) or ssm_local_cleanup.unreachable | default(false)) else []),'warnings':ssm_result.warnings + (['Operação concluída, mas cleanup local falhou.'] if (ssm_local_cleanup.failed | default(false) or ssm_local_cleanup.unreachable | default(false)) else [])}) }}
+      when: ssm_local_cleanup is not skipped
+    - name: Restore | Marcar operação concluída
+      ansible.builtin.set_fact:
+        ssm_result: '{{ ssm_result | combine({''status'':''SUCCESS'',''error'':''''}) }}'
+  rescue:
+    - name: Registrar falha operacional
+      ansible.builtin.set_fact:
+        ssm_result: >-
+          {{ (ssm_result | default({'steps':[],'warnings':[]})) | combine({'status':'FAILED','error':(ssm_result.error if (ssm_result.error | default('')) not in ['', 'Operação não finalizada'] else (ansible_failed_task.name ~ ': ' ~ (ansible_failed_result.msg | default('Falha operacional'))))}) }}
+      no_log: true
+  always:
+    - name: Finalizar locks e resultado
+      ansible.builtin.include_tasks: 79_finalize_operation.yml

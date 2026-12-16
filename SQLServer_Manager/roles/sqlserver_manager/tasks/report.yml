@@ -1,0 +1,5 @@
+---
+- ansible.builtin.import_tasks: 81_report_rows.yml
+- ansible.builtin.import_tasks: 88_cleanup_cifs_backup.yml
+- ansible.builtin.import_tasks: 85_publish_cifs.yml
+- ansible.builtin.import_tasks: 90_build_report.yml

@@ -1,0 +1,27 @@
+---
+- name: Inicializar planejamento
+  ansible.builtin.set_fact:
+    ssm_plan_ok: false
+    ssm_plan_error: ''
+    ssm_source_plan: []
+    ssm_restore_plan: []
+    ssm_started_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+    ssm_run_id: "{{ lookup('pipe', 'date -u +%Y%m%dT%H%M%S%N') }}_{{ 1000000000 | random }}"
+- name: Definir horário e identificação dos artefatos
+  ansible.builtin.set_fact:
+    ssm_started_at: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_started_epoch | int | string) ~ ' ' ~ ('+%d/%m/%Y %H:%M:%S' | quote)) }}"
+    ssm_job_id: "{{ awx_job_id | default(tower_job_id | default('local')) | string }}"
+- name: Definir identificação legível do job
+  ansible.builtin.set_fact:
+    ssm_artifact_id: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_started_epoch | int | string) ~ ' ' ~ ('+%Y%m%d_%H%M%S' | quote)) ~ '_job_' ~ ssm_job_id if ssm_job_id is match('^[0-9]+$') else ssm_run_id ~ '_job_local' }}"
+- block:
+    - ansible.builtin.import_tasks: 00_normalize_inputs.yml
+    - ansible.builtin.import_tasks: 10_load_database_config.yml
+    - ansible.builtin.import_tasks: 20_resolve_plan.yml
+    - ansible.builtin.import_tasks: 25_create_dynamic_hosts.yml
+    - ansible.builtin.set_fact:
+        ssm_plan_ok: true
+  rescue:
+    - name: Registrar falha do controller
+      ansible.builtin.set_fact:
+        ssm_plan_error: "{{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('Falha no planejamento') }}"

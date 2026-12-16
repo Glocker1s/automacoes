@@ -1,0 +1,138 @@
+---
+- name: Restore | Liberar auxiliar ou executar promote
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_security }}
+      {{ ssm_ps_identity }}
+      function Recover-Promote([int]$OriginalId, [int]$StageId, [bool]$AsyncStats) {
+          $a = DbById $OriginalId
+          $b = DbById $StageId
+          if ($null -eq $a -or $null -eq $b) { throw 'Base original ou auxiliar não encontrada por database_id.' }
+          # Se a nova base já foi liberada, não desfazer automaticamente possíveis escritas.
+          if ($b.name -ceq $cfg.database -and $b.state_desc -eq 'ONLINE' -and $b.user_access_desc -eq 'MULTI_USER') {
+              $script:released = $true
+              Warn 'Nova base já está MULTI_USER. Rollback automático não executado; avaliar escritas com DBA.'
+              return
+          }
+          $aName = [string]$a.name; $bName = [string]$b.name
+          if ($aName -cnotin @($cfg.database,$oldName) -or $bName -cnotin @($stageName,$cfg.database)) { throw 'Nomes inesperados; recuperação automática bloqueada.' }
+          $q = [int]$cfg.timeouts.promote
+          if ($bName -ceq $cfg.database) {
+              if (DbInfo $stageName) { throw 'Nome da auxiliar já ocupado.' }
+              Sql "ALTER DATABASE $(Id $bName) SET SINGLE_USER WITH ROLLBACK IMMEDIATE; ALTER DATABASE $(Id $bName) MODIFY NAME=$(Id $stageName);" 'master' $q | Out-Null
+          }
+          if ($a.state_desc -eq 'OFFLINE') { Sql "ALTER DATABASE $(Id $aName) SET ONLINE;" 'master' $q | Out-Null }
+          if ($aName -ceq $oldName) {
+              if (DbInfo $cfg.database) { throw 'Nome original ocupado; recuperação manual necessária.' }
+              Sql "ALTER DATABASE $(Id $aName) SET SINGLE_USER WITH ROLLBACK IMMEDIATE; ALTER DATABASE $(Id $aName) MODIFY NAME=$(Id $cfg.database);" 'master' $q | Out-Null
+          }
+          Assert-Id $cfg.database $OriginalId
+          $async = if ($AsyncStats) {'ON'} else {'OFF'}
+          Sql "ALTER DATABASE $(Id $cfg.database) SET MULTI_USER WITH ROLLBACK IMMEDIATE; ALTER DATABASE $(Id $cfg.database) SET AUTO_UPDATE_STATISTICS_ASYNC $async;" 'master' $q | Out-Null
+          $recovered = DbInfo $cfg.database
+          if ($recovered.database_id -ne $OriginalId -or $recovered.state_desc -ne 'ONLINE' -or $recovered.user_access_desc -ne 'MULTI_USER') { throw 'Recuperação não confirmada.' }
+          Step 'Recuperação automática: base original voltou ao nome original e MULTI_USER.'
+      }
+      function Promote-Database($OriginalInfo, [int]$StageId) {
+          $originalId = [int]$OriginalInfo.database_id
+          $q = [int]$cfg.timeouts.promote
+          Assert-Id $cfg.database $originalId
+          Assert-Id $stageName $StageId
+          # A _old anterior só é removida depois de todas as validações prévias.
+          $previous = DbInfo $oldName
+          if ($previous) {
+              Assert-Standalone $previous $oldName
+              if ($previous.state_desc -notin @('ONLINE','OFFLINE')) { throw 'A _old anterior está em estado não suportado; revisar manualmente.' }
+              try {
+                  # ONLINE antes de DROP: SQL Server pode deixar arquivos de uma base OFFLINE no disco.
+                  if ($previous.state_desc -eq 'OFFLINE') { Sql "ALTER DATABASE $(Id $oldName) SET ONLINE;" 'master' $q | Out-Null }
+                  Assert-Id $oldName $previous.database_id
+                  Sql "ALTER DATABASE $(Id $oldName) SET AUTO_UPDATE_STATISTICS_ASYNC OFF; ALTER DATABASE $(Id $oldName) SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $(Id $oldName);" 'master' $q | Out-Null
+                  Step "_old anterior excluída: $oldName."
+              } catch {
+                  $still = DbInfo $oldName
+                  if ($still -and $still.database_id -eq $previous.database_id) {
+                      try { Sql "ALTER DATABASE $(Id $oldName) SET OFFLINE WITH ROLLBACK IMMEDIATE;" 'master' $q | Out-Null } catch { Warn 'Não foi possível recolocar _old anterior OFFLINE.' }
+                  }
+                  throw
+              }
+          }
+          try {
+              # Um único batch no master reduz janela de concorrência entre ALTERs; não é transação.
+              # Aplicações e SQL Agent devem estar impedidos de reconectar durante o corte.
+              $async = if ($OriginalInfo.is_auto_update_stats_async_on) {'ON'} else {'OFF'}
+              $original = Id $cfg.database; $stage = Id $stageName; $old = Id $oldName
+              $sql = @"
+      ALTER DATABASE $original SET AUTO_UPDATE_STATISTICS_ASYNC OFF;
+      ALTER DATABASE $stage SET AUTO_UPDATE_STATISTICS_ASYNC OFF;
+      ALTER DATABASE $original SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+      ALTER DATABASE $stage SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+      ALTER DATABASE $original MODIFY NAME=$old;
+      ALTER DATABASE $stage MODIFY NAME=$original;
+      ALTER DATABASE $old SET OFFLINE WITH ROLLBACK IMMEDIATE;
+      ALTER DATABASE $original SET AUTO_UPDATE_STATISTICS_ASYNC $async;
+      ALTER DATABASE $original SET MULTI_USER;
+      "@
+              Step 'Iniciando cutover: encerrar conexões, renomear e isolar _old.'
+              Sql $sql 'master' $q | Out-Null
+              $script:released = $true
+              Assert-Id $cfg.database $StageId
+              Assert-Id $oldName $originalId
+              $active = DbInfo $cfg.database; $oldDb = DbInfo $oldName
+              if ($active.state_desc -ne 'ONLINE' -or $active.user_access_desc -ne 'MULTI_USER' -or $oldDb.state_desc -ne 'OFFLINE') { throw 'Estado final pós-promote inesperado.' }
+              Step "Promote concluído: $($cfg.database) ONLINE/MULTI_USER; $oldName OFFLINE."
+          } catch {
+              $err = $_.Exception.Message
+              if (-not $script:released) {
+                  try { Recover-Promote $originalId $StageId ([bool]$OriginalInfo.is_auto_update_stats_async_on) } catch { $state.manual_intervention = $true; Warn ('Falha na recuperação automática do promote: ' + $_.Exception.Message) }
+              } else { $state.manual_intervention = $true; Warn 'Falha após liberação da nova base; recuperação manual obrigatória.' }
+              throw "Promote falhou: $err"
+          }
+      }
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          $currentOriginal = DbInfo $cfg.database
+          Assert-Target $currentOriginal $cfg.database
+          Assert-Id $cfg.database $state.original_id
+          Assert-Id $stageName $state.stage_id
+          Validate-Snapshot (Unpack $state.expected) (Snapshot $stageName)
+          Validate-Snapshot (Unpack $state.desired) (Snapshot $cfg.database)
+          if ($cfg.restore.mode -eq 'promote') {
+              Promote-Database $currentOriginal $script:stageId
+              $result.final_database = $cfg.database
+              $result.old_database = $oldName
+          } else {
+              # Se houver erro durante a liberação, não colocar OFFLINE uma base possivelmente já em uso.
+              $state.manual_intervention = $true
+              Sql "ALTER DATABASE $(Id $stageName) SET MULTI_USER WITH ROLLBACK IMMEDIATE;" 'master' $cfg.timeouts.promote | Out-Null
+              $state.manual_intervention = $false
+              $script:released = $true
+              Assert-Id $stageName $script:stageId
+              $final = DbInfo $stageName
+              if ($final.state_desc -ne 'ONLINE' -or $final.user_access_desc -ne 'MULTI_USER') { throw 'Estado final restore_only inesperado.' }
+              $result.final_database = $stageName
+              Step "Restore Only concluído: $stageName ONLINE/MULTI_USER. Original e _old intactas."
+          }
+          $state.final_database = $result.final_database
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+      CaptureSql: '{{ lookup(''file'', role_path ~ ''/files/sql/capture_security.sql'') }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Restore | Liberar auxiliar ou executar promote
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Restore | Liberar auxiliar ou executar promote
+    ssm_step_optional: false
+  when: ssm_step is not skipped

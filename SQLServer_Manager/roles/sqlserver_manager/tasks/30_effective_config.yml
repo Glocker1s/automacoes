@@ -1,0 +1,55 @@
+---
+- name: Resolver configuração do host (defaults < profile < host)
+  ansible.builtin.set_fact:
+    ssm_effective: >-
+      {{
+        {
+          'run_id': hostvars.localhost.ssm_run_id,
+          'artifact_id': hostvars.localhost.ssm_artifact_id,
+          'key': hostvars.localhost.ssm_key_normalized,
+          'database': ssm_node.database_name,
+          'instance': ssm_node.instance_name,
+          'connection_target': ssm_node.connection_target | default('.' if ssm_node.instance_name | upper == 'MSSQLSERVER' else '.' ~ ssm_windows_separator ~ ssm_node.instance_name),
+          'source_database': hostvars.localhost.ssm_source_reference.database_name,
+          'source_instance': hostvars.localhost.ssm_source_reference.instance_name,
+          'source_name': hostvars.localhost.ssm_source_reference.name,
+          'source_env': hostvars.localhost.ssm_source_reference.env,
+          'env': ssm_node.env,
+          'host_name': ssm_node.name,
+          'cifs': hostvars.localhost.ssm_cifs_effective,
+          'trust_server_certificate': ssm_node.trust_server_certificate | default(ssm_trust_server_certificate) | bool,
+          'backup': {'copy_only':ssm_backup_copy_only | bool,'compression':ssm_backup_compression | bool,'checksum':ssm_backup_checksum | bool,'storage_mode':ssm_backup_storage_mode,'root_dir':ssm_backup_root_dir,'cleanup_local':ssm_cleanup_local_backup | bool} | combine(hostvars.localhost.ssm_profile.backup | default({}), ssm_node.backup | default({}), recursive=True),
+          'restore': {'mode':ssm_restore_mode_default,'storage_mode':ssm_restore_storage_mode,'root_dir':ssm_restore_root_dir,'data_dir':'','log_dir':'','cleanup_local':ssm_cleanup_local_restore | bool,'dbcc_checkdb':ssm_dbcc_checkdb | bool,'staging_isolation_confirmed':ssm_staging_isolation_confirmed | bool,'post_restore_sql_files':[]} | combine(hostvars.localhost.ssm_profile.restore | default({}), ssm_node.restore | default({}), recursive=True),
+          'masking': {'enabled':false,'run_on_envs':[],'protected_envs':['prd','prod','production'],'scripts':[]} | combine(hostvars.localhost.ssm_profile.masking | default({}), ssm_node.masking | default({}), recursive=True),
+          'suffixes': {'temp':ssm_restore_temp_suffix,'old':ssm_restore_old_suffix,'new':ssm_restore_only_suffix},
+          'timeouts': {'query':ssm_sql_query_timeout_seconds | int,'backup':ssm_backup_timeout_seconds | int,'restore':ssm_restore_timeout_seconds | int,'promote':ssm_promote_timeout_seconds | int,'transfer':ssm_transfer_timeout_seconds | int},
+          'requested_backup':ssm_restore_backup_name,
+          'expected_backup': (hostvars[groups['ssm_source_targets'][0]].ssm_result.backup | default({}) if hostvars.localhost.ssm_action_normalized == 'sync' and ssm_node_phase == 'restore' else {}),
+          'action':hostvars.localhost.ssm_action_normalized
+        }
+      }}
+- name: Aplicar override explícito do survey
+  ansible.builtin.set_fact:
+    ssm_effective: "{{ ssm_effective | combine({'restore': {'mode': ssm_restore_mode}}, recursive=True) }}"
+  when: ssm_restore_mode | length > 0
+- name: Validar configurações efetivas
+  ansible.builtin.assert:
+    that:
+      - ssm_effective.backup.storage_mode in ['local','cifs']
+      - ssm_effective.restore.storage_mode in ['local','cifs']
+      - ssm_effective.restore.mode in ['promote','restore_only']
+      - ssm_effective.backup.copy_only is boolean
+      - ssm_effective.backup.compression is boolean
+      - ssm_effective.backup.checksum is boolean
+      - ssm_effective.restore.staging_isolation_confirmed is boolean
+      - ssm_effective.restore.dbcc_checkdb is boolean
+      - ssm_effective.backup.cleanup_local is boolean
+      - ssm_effective.restore.cleanup_local is boolean
+      - ssm_effective.suffixes.values() | unique | list | length == 3
+      - ssm_effective.timeouts.values() | min | int > 0
+      - ssm_effective.restore.post_restore_sql_files is sequence and ssm_effective.restore.post_restore_sql_files is not string
+- name: Inicializar status do host
+  ansible.builtin.set_fact:
+    ssm_result:
+      status: FAILED
+      error: 'Operação não finalizada'

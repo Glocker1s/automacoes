@@ -1,0 +1,25 @@
+SQL SERVER MANAGER | LOG DE {{ item.phase | upper }}
+Execução: {{ ssm_run_id }} / Job #{{ awx_job_id | default(tower_job_id | default('local')) }}
+Host: {{ item.host }} | Ambiente: {{ item.env }} | Base: {{ item.database }}
+Status: {{ item.result.status }}
+Início: {{ item.result.started_at | default('-') }} | Fim: {{ item.result.finished_at | default('-') }} | Duração: {{ item.result.duration | default('-') }}
+Fuso dos horários da operação: {{ ssm_report_timezone | default('America/Sao_Paulo') }}
+{% if item.result.backup is defined %}Backup: {{ item.result.backup.name | default('-') }}
+GUID: {{ item.result.backup.guid | default('-') }} | Bytes: {{ item.result.backup.bytes | default('-') }}
+Storage: {{ item.result.backup.storage_mode | default('-') }} | COPY_ONLY: {{ item.result.backup.copy_only | default('-') }}
+{% endif %}{% if item.result.final_database is defined %}Base final: {{ item.result.final_database }}
+{% endif %}{% if item.result.old_database is defined %}Base anterior: {{ item.result.old_database }}
+{% endif %}
+{% if item.result.script_plan | default([]) | length %}=== MASKING E SQL PÓS-RESTORE ===
+{% for planned in item.result.script_plan %}{% set executed = item.result.script_results | default([]) | selectattr('category','equalto',planned.category) | selectattr('file','equalto',planned.file) | list %}{% set run = executed[0] if executed else {} %}{{ planned.category }} | {{ planned.file }} | Base: {{ run.base | default('-') }} | {{ run.status | default('NOT_RUN') }}
+{% endfor %}{% endif %}
+=== ETAPAS / MENSAGENS SQL (horário local do Windows) ===
+{% for step in item.result.steps | default([]) %}{{ step }}
+{% else %}Sem etapas remotas retornadas.
+{% endfor %}
+=== AVISOS ===
+{% for warning in item.result.warnings | default([]) %}{{ warning }}
+{% else %}Nenhum.
+{% endfor %}
+=== ERRO ===
+{{ item.result.error | default('') or 'Nenhum.' }}

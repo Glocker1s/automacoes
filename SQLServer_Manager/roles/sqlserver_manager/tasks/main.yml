@@ -1,0 +1,3 @@
+---
+- name: Executar fase
+  ansible.builtin.include_tasks: "{{ ssm_phase }}.yml"

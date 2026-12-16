@@ -1,0 +1,163 @@
+---
+- name: Backup | Registrar horário inicial
+  ansible.builtin.set_fact:
+    ssm_activity_started_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+- name: Backup | Formatar horário inicial
+  ansible.builtin.set_fact:
+    ssm_activity_started_at: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_activity_started_epoch | int | string) ~ ' ' ~ ('+%d/%m/%Y %H:%M:%S' | quote)) }}"
+- name: Backup | Bloco controlado
+  block:
+    - name: Backup | Resolver configuração
+      ansible.builtin.include_tasks: 30_effective_config.yml
+    - name: Backup | Inicializar operação
+      ansible.builtin.include_tasks: 31_initialize_operation.yml
+    - name: Backup | Validar base e preparar caminhos
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_storage }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_identity }}
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              Connect-Share
+              $db = DbInfo $cfg.database
+              if ($null -eq $db -or $db.database_id -le 4 -or $db.state_desc -ne 'ONLINE' -or -not (IsNull $db.source_database_id) -or $db.is_distributor) { throw 'Origem deve ser uma base de usuário ONLINE, não snapshot/distribuição.' }
+              $state.original_id = [int]$db.database_id
+              # Nome legível no padrão Oracle/PostgreSQL; run_id permanece interno.
+              $name = "$($cfg.key)_$($cfg.env)_$($cfg.artifact_id).bak"
+              Assert-BackupName $name
+              if (-not (Test-Path -LiteralPath $shareDir -PathType Container)) { New-Item -ItemType Directory -Path $shareDir -Force | Out-Null }
+              $shareFile = Join-Path $shareDir $name
+              if (Test-Path -LiteralPath $shareFile) { throw 'Backup já existe no CIFS.' }
+              if ($cfg.backup.storage_mode -eq 'local') {
+                  Ensure-LocalDir $cfg.backup.root_dir
+                  $state.local_artifact = Join-Path $cfg.backup.root_dir $name
+                  if (Test-Path -LiteralPath $state.local_artifact) { throw 'Backup local já existe.' }
+                  $path = $state.local_artifact
+              } else { $path = "$uncDir\$name" }
+              $state.name = $name
+              $state.backup_path = $path
+              Step "Backup planejado: $name."
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+        error_action: stop
+        depth: 10
+        sensitive_parameters:
+          - name: ShareCredential
+            username: >-
+              {{ (ssm_cifs_domain ~ ssm_windows_separator ~ ansible_user) if ssm_cifs_domain and ssm_windows_separator not in ansible_user and '@' not in ansible_user else ansible_user }}
+            password: '{{ ansible_password }}'
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Backup | Validar base e preparar caminhos
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Backup | Validar base e preparar caminhos
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Backup | Executar BACKUP DATABASE
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_identity }}
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              Assert-Id $cfg.database $state.original_id
+              $options = @('STATS=10', 'STOP_ON_ERROR')
+              if ($cfg.backup.copy_only) { $options += 'COPY_ONLY' }
+              if ($cfg.backup.compression) { $options += 'COMPRESSION' } else { $options += 'NO_COMPRESSION' }
+              if ($cfg.backup.checksum) { $options += 'CHECKSUM' } else { $options += 'NO_CHECKSUM' }
+              Step "BACKUP FULL: copy_only=$($cfg.backup.copy_only); storage=$($cfg.backup.storage_mode)."
+              $Ansible.Changed = $true
+              Sql "BACKUP DATABASE $(Id $cfg.database) TO DISK=$(Lit $state.backup_path) WITH $($options -join ', ');" 'master' $cfg.timeouts.backup -LogMessages | Out-Null
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+        error_action: stop
+        depth: 10
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Backup | Executar BACKUP DATABASE
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Backup | Executar BACKUP DATABASE
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Backup | Validar HEADERONLY e VERIFYONLY
+      ansible.windows.win_powershell:
+        script: |
+          {{ ssm_ps_entry }}
+          {{ ssm_ps_basic }}
+          {{ ssm_ps_sql }}
+          {{ ssm_ps_storage }}
+          {{ ssm_ps_locks }}
+          {{ ssm_ps_identity }}
+          try {
+              Connect-Sql
+              Assert-DatabaseLock
+              Assert-Id $cfg.database $state.original_id
+              $h = Header $state.backup_path
+              if ($h.DatabaseName -cne $cfg.database -or [bool]$h.IsCopyOnly -ne $cfg.backup.copy_only -or [bool]$h.HasBackupChecksums -ne $cfg.backup.checksum) { throw 'Metadados do backup divergentes.' }
+              Verify-Backup $state.backup_path $h
+              Step 'HEADERONLY e VERIFYONLY aprovados.'
+              $state.backup_meta = Pack ([ordered]@{DatabaseName=[string]$h.DatabaseName;ServerName=[string]$h.ServerName;BackupSetGUID=[string]$h.BackupSetGUID;HasBackupChecksums=[bool]$h.HasBackupChecksums;IsCopyOnly=[bool]$h.IsCopyOnly})
+          {{ ssm_ps_finish }}
+        parameters:
+          ConfigJson: '{{ ssm_effective | to_json }}'
+          StateJson: '{{ ssm_state | to_json }}'
+        error_action: stop
+        depth: 10
+      register: ssm_step
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+    - name: Registrar etapa | Backup | Validar HEADERONLY e VERIFYONLY
+      ansible.builtin.include_tasks: 80_collect_logs.yml
+      vars:
+        ssm_step_label: Backup | Validar HEADERONLY e VERIFYONLY
+        ssm_step_optional: false
+      when: ssm_step is not skipped
+    - name: Backup | Publicar no CIFS
+      ansible.builtin.include_tasks: 32_publish_backup.yml
+    - name: Backup | Remover cópia local do .bak
+      ansible.windows.win_file:
+        path: '{{ ssm_state.local_artifact }}'
+        state: absent
+      register: ssm_local_cleanup
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - ssm_effective.backup.cleanup_local | bool
+        - ssm_state.local_artifact | length > 0
+    - name: Backup | Registrar cleanup local
+      ansible.builtin.set_fact:
+        ssm_result: >-
+          {{ ssm_result | combine({'steps':ssm_result.steps + (['Cópia local do backup removida.'] if not (ssm_local_cleanup.failed | default(false) or ssm_local_cleanup.unreachable | default(false)) else []),'warnings':ssm_result.warnings + (['Operação concluída, mas cleanup local falhou.'] if (ssm_local_cleanup.failed | default(false) or ssm_local_cleanup.unreachable | default(false)) else [])}) }}
+      when: ssm_local_cleanup is not skipped
+    - name: Backup | Marcar operação concluída
+      ansible.builtin.set_fact:
+        ssm_result: '{{ ssm_result | combine({''status'':''SUCCESS'',''error'':''''}) }}'
+  rescue:
+    - name: Registrar falha operacional
+      ansible.builtin.set_fact:
+        ssm_result: >-
+          {{ (ssm_result | default({'steps':[],'warnings':[]})) | combine({'status':'FAILED','error':(ssm_result.error if (ssm_result.error | default('')) not in ['', 'Operação não finalizada'] else (ansible_failed_task.name ~ ': ' ~ (ansible_failed_result.msg | default('Falha operacional'))))}) }}
+      no_log: true
+  always:
+    - name: Finalizar locks e resultado
+      ansible.builtin.include_tasks: 79_finalize_operation.yml

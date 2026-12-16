@@ -1,0 +1,90 @@
+---
+- name: Restore | Selecionar, reservar e preparar backup
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_storage }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      function Select-Backup {
+          if (-not (Test-Path -LiteralPath $shareDir -PathType Container)) { throw 'Catálogo CIFS da origem não encontrado.' }
+          $manifest = $null
+          if ($cfg.action -eq 'sync') {
+              if (-not $cfg.expected_backup.name -or -not $cfg.expected_backup.guid) { throw 'Sync sem referência exata do backup.' }
+              $name = [string]$cfg.expected_backup.name
+              Assert-BackupName $name
+              $manifest = Read-Manifest $name
+              if (-not $manifest -or $manifest.guid -cne $cfg.expected_backup.guid -or [long]$manifest.bytes -ne [long]$cfg.expected_backup.bytes) { throw 'Manifesto do sync não corresponde ao backup desta execução.' }
+          } elseif ($cfg.requested_backup -eq 'latest') {
+              $ready = @(Get-ChildItem -LiteralPath $shareDir -Filter '*.bak.ready.json' -File | Sort-Object -Property Name -Descending)
+              if ($ready.Count -eq 0) { throw 'Nenhum backup publicado encontrado (latest).' }
+              # Escolhe por published_utc para refletir publicação real, independentemente do padrão do nome.
+              $candidates = @($ready | ForEach-Object {
+                  $n = $_.Name.Substring(0, $_.Name.Length - '.ready.json'.Length)
+                  Assert-BackupName $n
+                  Read-Manifest $n
+              } | Sort-Object -Property published_utc -Descending)
+              $manifest = $candidates[0]
+              $name = [string]$manifest.name
+          } else {
+              $name = [string]$cfg.requested_backup
+              Assert-BackupName $name
+              $manifest = Read-Manifest $name
+              if (-not $manifest) { Warn 'Backup externo sem marcador: validado por HEADERONLY/VERIFYONLY; origem do arquivo deve ser confirmada pelo DBA.' }
+          }
+          Assert-BackupName $name
+          Reserve-Backup $name
+          if ($manifest) {
+              $fresh = Read-Manifest $name
+              if (-not $fresh -or $fresh.guid -cne $manifest.guid -or [long]$fresh.bytes -ne [long]$manifest.bytes) { throw 'Manifesto mudou após seleção do backup.' }
+              $manifest = $fresh
+          }
+          $shareFile = Join-Path $shareDir $name
+          $bytes = (Get-Item -LiteralPath $shareFile).Length
+          if ($bytes -le 0 -or ($manifest -and [long]$manifest.bytes -ne $bytes)) { throw 'Tamanho do backup CIFS inconsistente.' }
+          if ($cfg.restore.storage_mode -eq 'local') {
+              Ensure-LocalDir $cfg.restore.root_dir
+              $state.local_artifact = Join-Path $cfg.restore.root_dir ("$($cfg.run_id)_$([Guid]::NewGuid().ToString('N').Substring(0,8)).bak")
+              Copy-Backup $shareFile $state.local_artifact $bytes
+              $path = $state.local_artifact
+          } else { $path = "$uncDir\$name" }
+          $header = Header $path
+          if ($header.DatabaseName -cne $cfg.source_database -or ($manifest -and [string]$header.BackupSetGUID -cne $manifest.guid)) { throw 'Backup não corresponde à base de origem configurada.' }
+          if ($header.ServerName -ieq $serverIdentity.ServerName -and $header.DatabaseName -in @($cfg.database,$stageName,$oldName)) { throw 'Backup pertence à mesma instância/base de destino; operação bloqueada.' }
+          if ($header.SoftwareVersionMajor -gt $serverIdentity.MajorVersion) { throw 'Backup gerado em versão SQL Server superior ao destino.' }
+          if ($cfg.action -eq 'sync' -and $cfg.expected_backup.physical_host -ieq $serverIdentity.PhysicalHost -and $cfg.expected_backup.instance -ieq $serverIdentity.InstanceName -and $header.DatabaseName -in @($cfg.database,$stageName,$oldName)) { throw 'Identidade física de origem e destino coincide; restore bloqueado.' }
+          $result.backup = BackupMetadata $name $header $bytes
+          $result.backup.storage_mode = $cfg.restore.storage_mode
+          $result.backup.managed = [bool]$manifest
+          Step "Backup selecionado; HEADERONLY aprovado: $name."
+          $state.backup_path = $path
+          $state.backup_meta = Pack ([ordered]@{ HasBackupChecksums=[bool]$header.HasBackupChecksums; BackupSetGUID=[string]$header.BackupSetGUID })
+      }
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Connect-Share
+          Select-Backup
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+    sensitive_parameters:
+      - name: ShareCredential
+        username: >-
+          {{ (ssm_cifs_domain ~ ssm_windows_separator ~ ansible_user) if ssm_cifs_domain and ssm_windows_separator not in ansible_user and '@' not in ansible_user else ansible_user }}
+        password: '{{ ansible_password }}'
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Restore | Selecionar, reservar e preparar backup
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Restore | Selecionar, reservar e preparar backup
+    ssm_step_optional: false
+  when: ssm_step is not skipped

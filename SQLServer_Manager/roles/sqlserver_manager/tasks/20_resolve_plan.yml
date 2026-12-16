@@ -1,0 +1,47 @@
+---
+- name: Determinar ambientes
+  ansible.builtin.set_fact:
+    ssm_source_env_effective: "{{ ssm_source_env_normalized or ssm_profile.default_source_env }}"
+    ssm_target_envs_effective: "{{ ssm_envs_normalized if (ssm_envs_normalized | length > 0 or ssm_hosts_normalized | length > 0) else (ssm_profile.default_sync_targets | default([]) if ssm_action_normalized == 'sync' else ssm_profile.default_restore_targets | default([])) }}"
+    ssm_source_candidates: []
+    ssm_target_candidates: []
+- name: Selecionar origem (também identifica o backup esperado em restore)
+  ansible.builtin.set_fact:
+    ssm_source_candidates: "{{ ssm_source_candidates + [item] }}"
+  loop: "{{ ssm_inventory_rows }}"
+  when:
+    - item.env == ssm_source_env_effective
+    - item.source | default(true) | bool
+    - not ssm_source_host_normalized or ssm_source_host_normalized in [item.name | lower, item.ansible_host | lower]
+- name: Selecionar destinos explícitos ou padrão
+  ansible.builtin.set_fact:
+    ssm_target_candidates: "{{ ssm_target_candidates + [item] }}"
+  loop: "{{ ssm_inventory_rows }}"
+  when:
+    - ssm_action_normalized != 'backup'
+    - item.target | default(true) | bool
+    - ssm_target_envs_effective | length > 0 or ssm_hosts_normalized | length > 0
+    - ssm_target_envs_effective | length == 0 or item.env in ssm_target_envs_effective
+    - ssm_hosts_normalized | length == 0 or (item.name | lower in ssm_hosts_normalized or item.ansible_host | lower in ssm_hosts_normalized)
+- name: Validar seleção integral e ambientes protegidos
+  ansible.builtin.assert:
+    that:
+      - ssm_source_candidates | length == 1
+      - ssm_action_normalized == 'backup' or ssm_target_candidates | length > 0
+      - ssm_action_normalized == 'backup' or (ssm_target_envs_effective | difference(ssm_target_candidates | map(attribute='env') | list) | length == 0)
+      - ssm_action_normalized == 'backup' or (ssm_hosts_normalized | difference((ssm_target_candidates | map(attribute='name') | map('lower') | list) + (ssm_target_candidates | map(attribute='ansible_host') | map('lower') | list)) | length == 0)
+      - ssm_target_candidates | selectattr('env', 'in', ssm_protected_envs) | list | length == 0
+      - ssm_inventory_rows | map(attribute='name') | map('lower') | unique | list | length == ssm_inventory_rows | length
+    fail_msg: 'Origem ambígua, destino inexistente, ambiente protegido ou nomes duplicados.'
+- name: Registrar referência de origem e plano
+  ansible.builtin.set_fact:
+    ssm_source_reference: "{{ ssm_source_candidates[0] }}"
+    ssm_source_plan: "{{ ssm_source_candidates if ssm_action_normalized in ['backup','sync'] else [] }}"
+    ssm_restore_plan: "{{ ssm_target_candidates }}"
+- name: Impedir destino igual à origem na configuração
+  ansible.builtin.assert:
+    that:
+      - not (item.ansible_host | lower == ssm_source_reference.ansible_host | lower and item.instance_name | lower == ssm_source_reference.instance_name | lower and item.database_name | lower == ssm_source_reference.database_name | lower)
+      - item.name | lower != ssm_source_reference.name | lower
+    fail_msg: 'Origem e destino representam a mesma base.'
+  loop: "{{ ssm_restore_plan }}"

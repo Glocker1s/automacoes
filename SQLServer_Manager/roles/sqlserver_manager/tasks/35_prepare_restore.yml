@@ -1,0 +1,68 @@
+---
+- name: Restore | Descobrir arquivos e validar MOVE/VERIFYONLY
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_storage }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Connect-Share
+          Assert-BackupReservation
+          $BackupPath = [string]$state.backup_path
+          $HeaderRow = Unpack $state.backup_meta
+          $files = @(Sql "RESTORE FILELISTONLY FROM DISK=$(Lit $BackupPath) WITH FILE=1;" 'master' $cfg.timeouts.restore)
+          if ($files.Count -lt 2 -or @($files | Where-Object { $_.Type -eq 'D' }).Count -lt 1 -or @($files | Where-Object { $_.Type -eq 'L' }).Count -lt 1) { throw 'Backup sem arquivos de dados/log esperados.' }
+          if (@($files | Where-Object { $_.Type -notin @('D','L') -or -not $_.IsPresent }).Count -gt 0) { throw 'FILESTREAM/FILETABLE, arquivos especiais ou ausentes não suportados na V2.' }
+          $dataDir = if ($cfg.restore.data_dir) { [string]$cfg.restore.data_dir } else { [string]$serverIdentity.DataPath }
+          $logDir = if ($cfg.restore.log_dir) { [string]$cfg.restore.log_dir } else { [string]$serverIdentity.LogPath }
+          Ensure-LocalDir $dataDir; Ensure-LocalDir $logDir
+          $token = [Guid]::NewGuid().ToString('N')
+          $moves = @(); $paths = @(); $dataIndex=0; $logIndex=0
+          foreach ($file in $files) {
+              if ($file.Type -eq 'D') {
+                  $dataIndex++
+                  $ext = if ($dataIndex -eq 1) { 'mdf' } else { 'ndf' }
+                  $path = Join-Path $dataDir ("ssm_${token}_data_${dataIndex}.$ext")
+              } else {
+                  $logIndex++
+                  $path = Join-Path $logDir ("ssm_${token}_log_${logIndex}.ldf")
+              }
+              if (Test-Path -LiteralPath $path) { throw 'Colisão de arquivo físico; restore bloqueado.' }
+              $moves += "MOVE $(Lit ([string]$file.LogicalName)) TO $(Lit $path)"
+              $paths += $path
+          }
+          # VERIFYONLY com MOVE verifica colisões e espaço necessário do restore na perspectiva SQL.
+          $checksum = if ($HeaderRow.HasBackupChecksums) { ', CHECKSUM' } else { '' }
+          $moveSql = $moves -join ', '
+          Sql "RESTORE VERIFYONLY FROM DISK=$(Lit $BackupPath) WITH FILE=1, $moveSql$checksum;" 'master' $cfg.timeouts.restore | Out-Null
+          if (-not $HeaderRow.HasBackupChecksums) { Warn 'Backup sem checksum: VERIFYONLY não valida checksums do backup.' }
+          Step "FILELISTONLY: $dataIndex arquivo(s) de dados e $logIndex log(s); MOVE/VERIFYONLY aprovados."
+          $state.move_sql = $moveSql
+          $state.checksum = $checksum
+          $script:stagePaths = @($paths)
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+    sensitive_parameters:
+      - name: ShareCredential
+        username: >-
+          {{ (ssm_cifs_domain ~ ssm_windows_separator ~ ansible_user) if ssm_cifs_domain and ssm_windows_separator not in ansible_user and '@' not in ansible_user else ansible_user }}
+        password: '{{ ansible_password }}'
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Restore | Descobrir arquivos e validar MOVE/VERIFYONLY
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Restore | Descobrir arquivos e validar MOVE/VERIFYONLY
+    ssm_step_optional: false
+  when: ssm_step is not skipped

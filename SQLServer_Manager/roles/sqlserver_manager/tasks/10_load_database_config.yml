@@ -1,0 +1,53 @@
+---
+- name: Carregar profile de banco
+  ansible.builtin.include_vars:
+    file: "{{ ssm_config_root }}/{{ ssm_key_normalized }}.yml"
+    name: ssm_profile_file
+- name: Resolver profile
+  ansible.builtin.set_fact:
+    ssm_profile: "{{ ssm_profile_file.cm.sqlserver_manager.databases[ssm_key_normalized] }}"
+    ssm_inventory_rows: []
+- name: Validar profile
+  ansible.builtin.assert:
+    that:
+      - ssm_profile.database_name | length > 0
+      - ssm_profile.hosts_env_sync is mapping
+      - (ssm_profile.cifs | default({})) is mapping
+      - "'share_root' not in (ssm_profile.cifs | default({})) and 'subpath' not in (ssm_profile.cifs | default({}))"
+      - ((ssm_profile.cifs | default({})).get('cleanup_backup_after_restore', ssm_cleanup_cifs_backup_after_restore)) is boolean
+    fail_msg: 'Profile inválido. Configure endereços e caminhos CIFS nos defaults, não em cifs.share_root/subpath.'
+- name: Validar configuração central do CIFS
+  ansible.builtin.assert:
+    that:
+      - ssm_cifs_enabled | bool
+      - ssm_cifs_addresses is mapping
+      - ssm_cifs_label | lower in ssm_cifs_addresses
+      - ssm_cifs_addresses[ssm_cifs_label | lower] is match('^//[^/]+/[^/]+/?$')
+      - ssm_cifs_backup_path is match('^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?$')
+      - "'.' not in ssm_cifs_backup_path.split('/') and '..' not in ssm_cifs_backup_path.split('/')"
+    fail_msg: 'CIFS obrigatório: verificar label, mapa de endereços e caminho do backup nos defaults.'
+- name: Resolver CIFS em formato UNC para operações Windows
+  ansible.builtin.set_fact:
+    ssm_cifs_effective:
+      share_root: "{{ ssm_cifs_addresses[ssm_cifs_label | lower] | replace('/', ssm_windows_separator) }}"
+      subpath: "{{ ssm_cifs_backup_path.strip('/') | replace('/', ssm_windows_separator) }}"
+      cleanup_backup_after_restore: "{{ (ssm_profile.cifs | default({})).get('cleanup_backup_after_restore', ssm_cleanup_cifs_backup_after_restore) | bool }}"
+- name: Expandir hosts configurados
+  ansible.builtin.set_fact:
+    ssm_inventory_rows: "{{ ssm_inventory_rows + [item.1 | combine({'env': item.0.key | lower, 'database_name': item.1.database_name | default(ssm_profile.database_name), 'instance_name': item.1.instance_name | default('MSSQLSERVER')})] }}"
+  loop: "{{ ssm_profile.hosts_env_sync | dict2items | subelements('value') }}"
+  when: item.1.enabled | default(true) | bool
+  loop_control:
+    label: "{{ item.0.key }}/{{ item.1.name }}"
+- name: Validar identificadores de hosts e bancos
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+      - item.ansible_host | length > 0
+      - item.database_name | length > 0
+      - item.instance_name | length > 0
+      - item.database_name | lower not in ['master','model','msdb','tempdb','distribution']
+      - item.database_name | length <= 100
+  loop: "{{ ssm_inventory_rows }}"
+  loop_control:
+    label: "{{ item.name }}"

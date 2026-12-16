@@ -1,0 +1,49 @@
+---
+- name: "{{ ssm_script_category }} | Executar {{ ssm_post_file }}"
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      $scriptLabel = '{{ ssm_script_category }} | {{ ssm_post_file }}'
+      $timer = [Diagnostics.Stopwatch]::StartNew()
+      try {
+          try {
+              Step "$scriptLabel | Base: $stageName | INICIO."
+              Connect-Sql
+              Assert-DatabaseLock
+              Assert-Id $stageName $state.stage_id
+              if ($PostSql -match '(?im)^\s*(GO\b|USE\b|:|!!)' -or [string]::IsNullOrWhiteSpace($PostSql)) { throw 'Script de pós-restore inválido (GO/USE/sqlcmd ou vazio).' }
+              Sql $PostSql $stageName $cfg.timeouts.restore | Out-Null
+              Assert-Id $stageName $state.stage_id
+              Step "$scriptLabel | SUCESSO | Duracao: $($timer.Elapsed.ToString('hh\:mm\:ss\.fff'))."
+              $Ansible.Changed = $true
+          } catch {
+              Step "$scriptLabel | FALHA | Duracao: $($timer.Elapsed.ToString('hh\:mm\:ss\.fff'))."
+              throw
+          }
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+      PostSql: '{{ lookup(''file'', ssm_script_directory ~ ''/'' ~ ssm_post_file) }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: "{{ ssm_script_category }} | Registrar resultado individual"
+  ansible.builtin.set_fact:
+    ssm_result: >-
+      {{ ssm_result | combine({'script_results': (ssm_result.script_results | default([])) +
+      [{'category':ssm_script_category,'file':ssm_post_file,'status':(((ssm_step.result | default({})).report | default({})).status | default('FAILED')),'base':ssm_state.stage_name}]}) }}
+  no_log: true
+- name: Registrar etapa | Executar script SQL
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: "{{ ssm_script_category }} | {{ ssm_post_file }}"
+    ssm_step_optional: false
+  when: ssm_step is not skipped

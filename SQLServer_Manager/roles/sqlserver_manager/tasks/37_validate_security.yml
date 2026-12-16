@@ -1,0 +1,41 @@
+---
+- name: Restore | Comparar segurança da auxiliar e da original
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_security }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          $desired = Unpack $state.desired
+          $expected = Unpack $state.expected
+          # Validações obrigatórias: snapshot esperado e ausência de drift no destino original.
+          Assert-Id $stageName $script:stageId
+          Assert-Id $cfg.database $state.original_id
+          Validate-Snapshot $expected (Snapshot $stageName)
+          Validate-Snapshot $desired (Snapshot $cfg.database)
+          $currentOriginal = DbInfo $cfg.database
+          Assert-Target $currentOriginal $cfg.database
+          if ($currentOriginal.database_id -ne $state.original_id) { throw 'Identidade original mudou.' }
+          Step 'Segurança e SIDs validados; segurança da base original permanece igual à captura.'
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+      CaptureSql: '{{ lookup(''file'', role_path ~ ''/files/sql/capture_security.sql'') }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Restore | Comparar segurança da auxiliar e da original
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Restore | Comparar segurança da auxiliar e da original
+    ssm_step_optional: false
+  when: ssm_step is not skipped

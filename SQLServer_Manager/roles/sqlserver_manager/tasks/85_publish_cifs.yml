@@ -1,0 +1,105 @@
+---
+- name: Inicializar anexos e destino de publicação
+  ansible.builtin.set_fact:
+    ssm_attachment_names: []
+    ssm_attachment_failed: false
+    ssm_attachment_error: ''
+    ssm_attachment_logs: []
+    ssm_attachment_label: "{{ send_mail_cifs | lower }}"
+    ssm_attachment_path: "{{ send_mail_cifs_path }}"
+    ssm_attachment_address: "{{ send_mail_cifs_address }}"
+    ssm_publish_candidates: []
+- name: Identificar hosts que responderam à operação remota
+  ansible.builtin.set_fact:
+    ssm_publish_candidates: "{{ ssm_publish_candidates + [item] }}"
+  loop: "{{ (groups.get('ssm_source_targets', []) + groups.get('ssm_restore_targets', [])) | unique }}"
+  when: hostvars[item].ssm_step_report is defined and not (hostvars[item].ssm_transport_uncertain | default(false) | bool)
+- name: Gerar e publicar logs em CIFS para o workflow de e-mail
+  when: ssm_cifs_enabled | bool and ssm_report_cifs_enabled | bool
+  block:
+    - name: Gerar log de backup ou restore por host
+      ansible.builtin.set_fact:
+        ssm_attachment_logs: "{{ ssm_attachment_logs + [{'name': 'ssm_' ~ ssm_artifact_id ~ '_' ~ item.phase ~ '_' ~ item.host ~ '.log', 'content': lookup('template','operation_log.txt.j2')}] }}"
+      loop: "{{ ssm_report_rows }}"
+      loop_control:
+        label: "{{ item.phase }} / {{ item.host }}"
+    - name: Gerar log consolidado de planejamento e cleanup
+      ansible.builtin.set_fact:
+        ssm_attachment_logs: "{{ ssm_attachment_logs + [{'name': 'ssm_' ~ ssm_artifact_id ~ '_controller.log', 'content': lookup('template','controller_log.txt.j2')}] }}"
+        ssm_publish_target: "{{ ssm_cifs_delegate_host or (ssm_publish_candidates | first | default('')) }}"
+    - name: Validar compartilhamento e host publicador
+      ansible.builtin.assert:
+        that:
+          - ssm_publish_target | length > 0
+          - ssm_attachment_label in ssm_attachment_address
+          - ssm_attachment_address[ssm_attachment_label] is match('^//[^/]+/[^/]+/?$')
+        fail_msg: 'Sem host Windows disponível ou CIFS de anexos configurado.'
+    - name: Publicar logs via PowerShell no compartilhamento do e-mail
+      ansible.windows.win_powershell:
+        script: |
+          param(
+              [Parameter(Mandatory=$true)][string]$ShareRoot,
+              [Parameter(Mandatory=$true)][string]$AttachmentPath,
+              [Parameter(Mandatory=$true)][string]$LogsJson,
+              [Parameter(Mandatory=$true)][PSCredential]$ShareCredential
+          )
+          $ErrorActionPreference = 'Stop'
+          $Ansible.Changed = $false
+          $result = [ordered]@{ names=@(); error='' }
+          $drive = 'SSM' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+          try {
+              if ($ShareRoot -notmatch '^\\\\[^\\/]+\\[^\\/]+\\?$') { throw 'Share de anexos inválido.' }
+              $relative = $AttachmentPath.Trim('/','\').Replace('/','\')
+              if ($relative -notmatch '^[A-Za-z0-9_.-]+(\\[A-Za-z0-9_.-]+)*$' -or @($relative.Split('\') | Where-Object { $_ -in @('.','..') }).Count -gt 0) { throw 'Diretório de anexos inválido.' }
+              New-PSDrive -Name $drive -PSProvider FileSystem -Root $ShareRoot -Credential $ShareCredential -ErrorAction Stop | Out-Null
+              $dir = "${drive}:\$relative"
+              if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+              # Windows PowerShell 5.1 retorna o array JSON como um único objeto no pipeline.
+              $logs = ConvertFrom-Json -InputObject $LogsJson
+              foreach ($log in $logs) {
+                  if ($log.name -isnot [string]) { throw 'Nome de log deve ser uma string individual.' }
+                  $name = [string]$log.name
+                  if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*\.log$' -or $name.Contains('..')) { throw 'Nome de log inválido.' }
+                  $path = Join-Path $dir $name
+                  if (Test-Path -LiteralPath $path) { throw 'Anexo já existe; não sobrescrever.' }
+                  $tmp = $path + '.' + [Guid]::NewGuid().ToString('N') + '.partial'
+                  try {
+                      # Criar o arquivo antes de Set-Content para evitar resolução duplicada do PSDrive.
+                      New-Item -ItemType File -Path $tmp -ErrorAction Stop | Out-Null
+                      Set-Content -LiteralPath $tmp -Value ([string]$log.content) -Encoding UTF8
+                      Move-Item -LiteralPath $tmp -Destination $path -ErrorAction Stop
+                      $result.names += $name
+                      $Ansible.Changed = $true
+                  } finally {
+                      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                  }
+              }
+          } catch { $result.error = $_.Exception.Message }
+          finally {
+              Remove-PSDrive -Name $drive -Force -ErrorAction SilentlyContinue
+              $Ansible.Result = $result
+          }
+        parameters:
+          ShareRoot: "{{ ssm_attachment_address[ssm_attachment_label] | replace('/', ssm_windows_separator) }}"
+          AttachmentPath: "{{ ssm_attachment_path }}"
+          LogsJson: "{{ ssm_attachment_logs | to_json }}"
+        sensitive_parameters:
+          - name: ShareCredential
+            username: "{{ (ssm_cifs_domain ~ ssm_windows_separator ~ hostvars[ssm_publish_target].ansible_user) if ssm_cifs_domain and ssm_windows_separator not in hostvars[ssm_publish_target].ansible_user and '@' not in hostvars[ssm_publish_target].ansible_user else hostvars[ssm_publish_target].ansible_user }}"
+            password: "{{ hostvars[ssm_publish_target].ansible_password }}"
+        error_action: stop
+        depth: 10
+      delegate_to: "{{ ssm_publish_target }}"
+      register: ssm_attachment_exec
+      ignore_unreachable: true
+      no_log: true
+    - name: Registrar anexos efetivamente publicados
+      ansible.builtin.set_fact:
+        ssm_attachment_names: "{{ ssm_attachment_exec.result.names | default([]) }}"
+        ssm_attachment_failed: "{{ (ssm_attachment_exec.result.names | default([]) | length != ssm_attachment_logs | length) or (ssm_attachment_exec.result.error | default('') | length > 0) }}"
+        ssm_attachment_error: "{{ ssm_attachment_exec.result.error | default('Falha de transporte na publicação dos anexos.') }}"
+  rescue:
+    - name: Registrar falha sem impedir relatório HTML
+      ansible.builtin.set_fact:
+        ssm_attachment_failed: true
+        ssm_attachment_error: 'Não foi possível publicar os anexos; verificar configuração CIFS, host publicador e permissões.'

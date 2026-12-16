@@ -1,0 +1,78 @@
+---
+# Survey
+ssm_action: backup
+ssm_database_key: ''
+ssm_source_env: ''
+ssm_source_host: ''
+ssm_target_envs: ''
+ssm_target_hosts: ''
+ssm_restore_backup_name: latest
+ssm_confirm_restore: 'nao'
+# Vazio usa profile/host (default técnico: promote).
+ssm_restore_mode: ''
+
+# Defaults técnicos (profile e host podem sobrescrever).
+ssm_backup_copy_only: true
+ssm_backup_compression: true
+ssm_backup_checksum: true
+ssm_backup_storage_mode: local
+ssm_backup_root_dir: 'C:\SQLServer_Manager\backup'
+ssm_restore_root_dir: 'C:\SQLServer_Manager\restore'
+ssm_windows_separator: '\'
+ssm_restore_storage_mode: local
+ssm_restore_mode_default: promote
+ssm_restore_temp_suffix: '_restoring'
+ssm_restore_old_suffix: '_old'
+ssm_restore_only_suffix: '_new'
+ssm_parallel_restores: 2
+ssm_protected_envs: [prd, prod, production]
+ssm_sql_query_timeout_seconds: 300
+ssm_backup_timeout_seconds: 14400
+ssm_restore_timeout_seconds: 14400
+ssm_promote_timeout_seconds: 300
+ssm_transfer_timeout_seconds: 14400
+ssm_dbcc_checkdb: true
+ssm_cleanup_local_backup: true
+ssm_cleanup_local_restore: true
+# CIFS — padrão PostgreSQL Manager / Oracle Manager.
+# O CIFS é obrigatório para o catálogo compartilhado na V2.
+ssm_cifs_enabled: true
+ssm_cifs_label: "producao"
+ssm_cifs_path: "/Ansible/sqlserver_manager"
+ssm_cifs_backup_path: "{{ ssm_cifs_path }}"
+ssm_cifs_attachment_path: "/Ansible/mail_attachments"
+ssm_cifs_addresses:
+  tutihofix: "//192.168.0.247/certs"
+  producao: "//192.168.0.247/certs"
+ssm_cifs_workgroup: "WORKGROUP"
+ssm_cifs_domain: "{{ ssm_cifs_workgroup }}"
+# Publicador opcional: host Windows no inventory com WinRM funcional.
+# Vazio: utiliza um host Windows que respondeu à operação.
+ssm_cifs_delegate_host: ""
+ssm_report_cifs_enabled: true
+
+# CLEANUP — remover somente após todos os restores concluídos com sucesso.
+ssm_cleanup_cifs_backup_after_restore: false
+
+# Atestado operacional: isolamento de rede/aplicação da auxiliar, dados autorizados.
+# Não é implementado por esta variável. Habilitar apenas após preparar o ambiente.
+ssm_staging_isolation_confirmed: false
+
+ssm_winrm_port: 5985
+ssm_winrm_transport: ntlm
+ssm_winrm_scheme: http
+ssm_winrm_server_cert_validation: validate
+ssm_winrm_message_encryption: always
+ssm_winrm_operation_timeout_sec: 60
+ssm_winrm_read_timeout_sec: 70
+# Credencial Machine do AAP: ansible_user / ansible_password para WinRM e SMB.
+# Não armazenar senhas nos defaults/profile nem criar credencial CIFS separada.
+ssm_config_root: "{{ playbook_dir }}/config/sqlserver_manager/databases"
+ssm_report_subject_prefix: 'Ansible-Report - SQL Server Manager'
+ssm_report_timezone: America/Sao_Paulo
+ssm_trust_server_certificate: false
+# Integração com workflow de e-mail existente; não envia SMTP diretamente.
+send_mail_cifs: "{{ ssm_cifs_label }}"
+send_mail_cifs_path: "{{ ssm_cifs_attachment_path }}"
+send_mail_cifs_address: "{{ ssm_cifs_addresses }}"
+cifs_workgroup: "{{ ssm_cifs_workgroup }}"

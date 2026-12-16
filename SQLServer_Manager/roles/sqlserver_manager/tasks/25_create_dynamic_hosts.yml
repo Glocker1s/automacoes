@@ -1,0 +1,20 @@
+---
+- name: Adicionar hosts de backup e restore
+  ansible.builtin.add_host:
+    name: "ssm_{{ item.0.phase }}_{{ item.1.name }}"
+    groups: "{{ item.0.group }}"
+    ansible_host: "{{ item.1.ansible_host }}"
+    ansible_user: "{{ ansible_user }}"
+    ansible_password: "{{ ansible_password }}"
+    ansible_connection: winrm
+    ansible_port: "{{ item.1.winrm_port | default(ssm_winrm_port) }}"
+    ansible_winrm_transport: "{{ item.1.winrm_transport | default(ssm_winrm_transport) }}"
+    ansible_winrm_scheme: "{{ item.1.winrm_scheme | default(ssm_winrm_scheme) }}"
+    ansible_winrm_server_cert_validation: "{{ ssm_winrm_server_cert_validation }}"
+    ansible_winrm_message_encryption: "{{ ssm_winrm_message_encryption }}"
+    ansible_winrm_operation_timeout_sec: "{{ ssm_winrm_operation_timeout_sec }}"
+    ansible_winrm_read_timeout_sec: "{{ ssm_winrm_read_timeout_sec }}"
+    ssm_node: "{{ item.1 }}"
+    ssm_node_phase: "{{ item.0.phase }}"
+  loop: "{{ [{'phase':'backup','group':'ssm_source_targets','nodes':ssm_source_plan},{'phase':'restore','group':'ssm_restore_targets','nodes':ssm_restore_plan}] | subelements('nodes') }}"
+  no_log: true

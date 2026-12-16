@@ -1,0 +1,14 @@
+SQL SERVER MANAGER | LOG CONTROLLER / CLEANUP
+Execução: {{ ssm_run_id }} / Job #{{ awx_job_id | default(tower_job_id | default('local')) }}
+Ação: {{ ssm_action_normalized | default(ssm_action) }} | Profile: {{ ssm_database_key }}
+Início: {{ ssm_started_at | default('-') }} | Fim dos hosts: {{ ssm_report_end }} ({{ ssm_report_timezone | default('America/Sao_Paulo') }})
+Planejamento: {{ 'OK' if ssm_plan_ok | default(false) else 'FALHA' }}
+{{ ssm_plan_error | default('') }}
+{% for row in ssm_report_rows %}{{ row.phase }} | {{ row.host }} | {{ row.env }} | {{ row.database }} | {{ row.result.status }} | Início: {{ row.result.started_at | default('-') }} | Fim: {{ row.result.finished_at | default('-') }} | Duração: {{ row.result.duration | default('-') }} | {{ row.result.error | default('') }}
+{% endfor %}
+=== CLEANUP DO BACKUP NO CIFS ===
+Status: {{ ssm_cleanup_result.status }}
+{{ ssm_cleanup_result.error | default('') }}
+{% for step in ssm_cleanup_result.steps | default([]) %}{{ step }}
+{% endfor %}{% for warning in ssm_cleanup_result.warnings | default([]) %}{{ warning }}
+{% endfor %}

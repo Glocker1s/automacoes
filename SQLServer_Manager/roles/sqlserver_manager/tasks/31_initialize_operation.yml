@@ -1,0 +1,62 @@
+---
+- name: Inicializar estado e resultado do host
+  ansible.builtin.set_fact:
+    ssm_state:
+      token: "{{ (hostvars.localhost.ssm_run_id ~ '_' ~ inventory_hostname) | hash('sha256') }}"
+      lock_acquired: false
+      lock_path: ''
+      lease_acquired: false
+      lease_name: ''
+      local_artifact: ''
+      name: ''
+      backup_path: ''
+      desired: ''
+      expected: ''
+      final_database: ''
+      original_id: 0
+      stage_id: 0
+      stage_paths: []
+      stage_name: ''
+      old_name: ''
+      restore_created: false
+      released: false
+      manual_intervention: false
+      backup_meta: ''
+      move_sql: ''
+      checksum: ''
+    ssm_result:
+      status: FAILED
+      error: Operação não finalizada
+      steps: []
+      warnings: []
+    ssm_transport_uncertain: false
+- name: Validar token de execução
+  ansible.builtin.assert:
+    that: ssm_state.token is match('^[a-f0-9]{64}$')
+- name: Precheck | Validar instância e adquirir lock
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Acquire-DatabaseLock
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Precheck | Validar instância e adquirir lock
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Precheck | Validar instância e adquirir lock
+    ssm_step_optional: false
+  when: ssm_step is not skipped

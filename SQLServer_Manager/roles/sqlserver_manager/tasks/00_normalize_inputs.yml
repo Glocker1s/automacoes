@@ -1,0 +1,21 @@
+---
+- name: Normalizar entradas do survey
+  ansible.builtin.set_fact:
+    ssm_action_normalized: "{{ ssm_action | string | trim | lower }}"
+    ssm_key_normalized: "{{ ssm_database_key | string | trim | lower }}"
+    ssm_source_env_normalized: "{{ ssm_source_env | string | trim | lower }}"
+    ssm_source_host_normalized: "{{ ssm_source_host | string | trim | lower }}"
+    ssm_envs_normalized: "{{ (ssm_target_envs if ssm_target_envs is sequence and ssm_target_envs is not string else (ssm_target_envs | string).split(',')) | map('trim') | map('lower') | reject('equalto', '') | unique | list }}"
+    ssm_hosts_normalized: "{{ (ssm_target_hosts if ssm_target_hosts is sequence and ssm_target_hosts is not string else (ssm_target_hosts | string).split(',')) | map('trim') | map('lower') | reject('equalto', '') | unique | list }}"
+    ssm_parallel_effective: "{{ ssm_parallel_restores | int }}"
+- name: Validar entradas e confirmação
+  ansible.builtin.assert:
+    that:
+      - not ansible_check_mode
+      - ssm_action_normalized in ['backup', 'restore', 'sync']
+      - ssm_key_normalized is match('^[a-z0-9_][a-z0-9_-]*$')
+      - ssm_parallel_effective | int >= 1
+      - ssm_restore_mode in ['', 'promote', 'restore_only']
+      - ssm_action_normalized == 'backup' or (ssm_confirm_restore | string | lower | trim) == 'sim'
+      - ssm_restore_backup_name == 'latest' or ssm_restore_backup_name is match('^[A-Za-z0-9][A-Za-z0-9_.-]*[.]bak$')
+    fail_msg: 'Survey inválido, check mode não suportado ou restore sem confirmação.'

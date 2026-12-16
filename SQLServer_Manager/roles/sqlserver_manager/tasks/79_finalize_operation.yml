@@ -1,0 +1,157 @@
+---
+- name: Finalização | Bloquear liberação automática se intervenção DBA necessária
+  ansible.builtin.set_fact:
+    ssm_transport_uncertain: true
+    ssm_result: >-
+      {{ ssm_result | combine({'warnings': (ssm_result.warnings | default([])) +
+      ['Intervenção DBA necessária: verificar a troca/liberação e o estado das bases antes de remover locks.']}) }}
+  when:
+    - ssm_state is defined
+    - ssm_state.manual_intervention | default(false) | bool or ((ssm_state.released | default(false) | bool) and ssm_result.status != 'SUCCESS')
+- name: Finalização | Indicar incerteza de transporte
+  ansible.builtin.set_fact:
+    ssm_result: >-
+      {{ ssm_result | combine({'warnings': (ssm_result.warnings | default([])) + ['Resultado remoto incerto: locks/reservas mantidos se adquiridos. DBA deve verificar SQL/WinRM antes de remover. Token: ' ~ (ssm_state.token | default('indisponível'))]}) }}
+  when: ssm_transport_uncertain | default(false) | bool
+- name: Finalização | Isolar auxiliar com falha
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      function Quarantine-Staging {
+          # Só toca na auxiliar desta execução, nunca em uma base pré-existente ou na ativa.
+          $d = DbInfo $stageName
+          if ($null -eq $d) { return }
+          if ($script:stageId -and $d.database_id -ne $script:stageId) { throw 'Identidade da auxiliar divergente.' }
+          $files = @(Sql "SELECT physical_name FROM sys.master_files WHERE database_id=$($d.database_id);" | ForEach-Object { [string]$_.physical_name })
+          if ($files.Count -ne $script:stagePaths.Count -or @($files | Where-Object { $_ -notin $script:stagePaths }).Count -gt 0) { throw 'Arquivos da auxiliar não correspondem à execução.' }
+          if ($d.state_desc -eq 'OFFLINE' -or $d.state_desc -eq 'RESTORING') { Step "Auxiliar preservada para análise: $stageName ($($d.state_desc))."; return }
+          Sql "ALTER DATABASE $(Id $stageName) SET OFFLINE WITH ROLLBACK IMMEDIATE;" 'master' $cfg.timeouts.promote | Out-Null
+          Step "Auxiliar colocada OFFLINE para análise: $stageName."
+      }
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Quarantine-Staging
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+  when:
+    - ssm_state.restore_created | default(false) | bool
+    - not (ssm_state.released | default(false) | bool)
+    - ssm_result.status != 'SUCCESS'
+    - not (ssm_transport_uncertain | default(false) | bool)
+    - ssm_state.lock_acquired | default(false) | bool
+- name: Registrar etapa | Finalização | Isolar auxiliar com falha
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Finalização | Isolar auxiliar com falha
+    ssm_step_optional: true
+  when: ssm_step is not skipped
+- name: Finalização | Preservar lock se isolamento falhou
+  ansible.builtin.set_fact:
+    ssm_transport_uncertain: true
+  when:
+    - ssm_state.restore_created | default(false) | bool
+    - not (ssm_state.released | default(false) | bool)
+    - ssm_result.status != 'SUCCESS'
+    - ssm_step is defined and ssm_step is not skipped
+    - ssm_step.result.report.status | default('FAILED') != 'SUCCESS'
+- name: Finalização | Liberar reserva SMB
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_storage }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Connect-Share
+          Release-BackupReservation
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+    sensitive_parameters:
+      - name: ShareCredential
+        username: >-
+          {{ (ssm_cifs_domain ~ ssm_windows_separator ~ ansible_user) if ssm_cifs_domain and ssm_windows_separator not in ansible_user and '@' not in ansible_user else ansible_user }}
+        password: '{{ ansible_password }}'
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+  when:
+    - ssm_state.lease_acquired | default(false) | bool
+    - not (ssm_transport_uncertain | default(false) | bool)
+- name: Registrar etapa | Finalização | Liberar reserva SMB
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Finalização | Liberar reserva SMB
+    ssm_step_optional: true
+  when: ssm_step is not skipped
+- name: Finalização | Liberar lock da base
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_identity }}
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Release-DatabaseLock
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+  when:
+    - ssm_state.lock_acquired | default(false) | bool
+    - not (ssm_transport_uncertain | default(false) | bool)
+    - not (ssm_state.lease_acquired | default(false) | bool)
+- name: Registrar etapa | Finalização | Liberar lock da base
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Finalização | Liberar lock da base
+    ssm_step_optional: true
+  when: ssm_step is not skipped
+- name: Finalização | Registrar artefatos mantidos
+  ansible.builtin.set_fact:
+    ssm_result: >-
+      {{ ssm_result | combine({'warnings':(ssm_result.warnings | default([])) + (['Lock persistente mantido: ' ~ ssm_state.lock_path] if ssm_state.lock_acquired | default(false) else []) + (['Reserva SMB mantida: ' ~ ssm_state.lease_name ~ '.lease.' ~ ssm_state.token] if ssm_state.lease_acquired | default(false) else []) + (['Artefato local para análise: ' ~ ssm_state.local_artifact] if ssm_result.status != 'SUCCESS' and ssm_state.local_artifact | default('') | length > 0 else [])}) }}
+  when: ssm_state is defined
+- name: Finalização | Registrar horário final
+  ansible.builtin.set_fact:
+    ssm_activity_finished_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+- name: Finalização | Calcular duração da operação
+  ansible.builtin.set_fact:
+    ssm_activity_finished_at: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_activity_finished_epoch | int | string) ~ ' ' ~ ('+%d/%m/%Y %H:%M:%S' | quote)) }}"
+    ssm_activity_duration_seconds: "{{ [0, (ssm_activity_finished_epoch | int) - (ssm_activity_started_epoch | int)] | max }}"
+- name: Finalização | Incorporar horários ao resultado
+  ansible.builtin.set_fact:
+    ssm_result: "{{ ssm_result | combine({'started_at': ssm_activity_started_at, 'finished_at': ssm_activity_finished_at, 'duration_seconds': ssm_activity_duration_seconds | int, 'duration': ('%02d:%02d:%02d' | format((ssm_activity_duration_seconds | int) // 3600, ((ssm_activity_duration_seconds | int) % 3600) // 60, (ssm_activity_duration_seconds | int) % 60))}) }}"
+- name: Finalização | Publicar resultado seguro do host
+  ansible.builtin.debug:
+    var: ssm_result

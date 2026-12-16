@@ -1,0 +1,75 @@
+
+---
+cm:
+  sqlserver_manager:
+    databases:
+      database_lab:
+        description: 'SQL Server Manager - Laboratorio'
+        database_name: DB_LAB
+        default_source_env: prd
+        default_sync_targets: [ti, tu]
+        default_restore_targets: []
+
+        backup:
+          root_dir: 'C:\SQLServer_Manager\backup'
+          copy_only: true
+          compression: true
+          checksum: true
+          storage_mode: cifs
+          cleanup_local: true
+
+        restore:
+          root_dir: 'C:\SQLServer_Manager\restore'
+          storage_mode: cifs
+          mode: promote
+          data_dir: ''
+          log_dir: ''
+          dbcc_checkdb: true
+          cleanup_local: true
+          staging_isolation_confirmed: true
+          post_restore_sql_files: []
+
+        masking:
+          enabled: false
+
+          run_on_envs:
+            - tu
+
+          protected_envs:
+            - prd
+
+          scripts:
+            - lab_masking_test.sql
+
+        hosts_env_sync:
+          prd:
+            - name: prd-sql-lab
+              ansible_host: 192.168.122.223
+              instance_name: MSSQLSERVER
+              database_name: DB_PRD
+              trust_server_certificate: true
+              source: true
+              target: false
+              enabled: true
+
+          ti:
+            - name: ti-sql-lab
+              ansible_host: 192.168.122.223
+              instance_name: SQLLAB01
+              database_name: DB_TI
+              trust_server_certificate: true
+              source: true
+              target: true
+              enabled: true
+
+          tu:
+            - name: tu-sql-lab
+              ansible_host: 192.168.122.223
+              instance_name: SQLLAB01
+              database_name: DB_TU
+              trust_server_certificate: true
+              source: true
+              target: true
+              enabled: true
+              restore:
+                mode: restore_only

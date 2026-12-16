@@ -1,0 +1,31 @@
+---
+# Uma execução remota retorna contexto privado e mensagens públicas separadamente.
+- name: Guardar contexto e acumular logs da etapa
+  ansible.builtin.set_fact:
+    ssm_step_report: "{{ _ssm_report }}"
+    ssm_transport_uncertain: "{{ ssm_transport_uncertain | bool or (ssm_step.result.state is not defined) }}"
+    ssm_state: "{{ ssm_step.result.state | default(ssm_state) }}"
+    ssm_result: >-
+      {{ ssm_result | combine(_ssm_report, recursive=False) | combine({
+        'status': ssm_result.status,
+        'error': (_ssm_report.error if _ssm_report.status != 'SUCCESS' and not (ssm_step_optional | bool) else ssm_result.error),
+        'steps': (ssm_result.steps | default([])) + (_ssm_report.steps | default([])),
+        'warnings': (ssm_result.warnings | default([])) + (_ssm_report.warnings | default([])) +
+          ([ssm_step_label ~ ': ' ~ _ssm_report.error] if _ssm_report.status != 'SUCCESS' and (ssm_step_optional | bool) else [])
+      }) }}
+  vars:
+    _ssm_report: >-
+      {{ ssm_step.result.report | default({'status':'FAILED',
+      'error':'Falha WinRM/PowerShell sem retorno estruturado; revisar servidor antes de reexecutar.',
+      'steps':[],'warnings':[]}) }}
+  no_log: true
+
+- name: Exibir resultado da etapa (sem contexto privado)
+  ansible.builtin.debug:
+    msg:
+      etapa: "{{ ssm_step_label }}"
+      status: "{{ ssm_step_report.status }}"
+      mensagens: "{{ ssm_step_report.steps | default([]) }}"
+      avisos: "{{ ssm_step_report.warnings | default([]) }}"
+      erro: "{{ ssm_step_report.error | default('') }}"
+  failed_when: ssm_step_report.status != 'SUCCESS' and not (ssm_step_optional | bool)

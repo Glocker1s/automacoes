@@ -1,0 +1,15 @@
+---
+- name: Inicializar relatório consolidado
+  ansible.builtin.set_fact:
+    ssm_report_rows: []
+    ssm_report_end_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+- name: Formatar fim das operações nos hosts
+  ansible.builtin.set_fact:
+    ssm_report_end: "{{ lookup('pipe', 'TZ=' ~ (ssm_report_timezone | quote) ~ ' date -d @' ~ (ssm_report_end_epoch | int | string) ~ ' ' ~ ('+%d/%m/%Y %H:%M:%S' | quote)) }}"
+- name: Consolidar resultados do plano
+  ansible.builtin.set_fact:
+    ssm_report_rows: "{{ ssm_report_rows + [{'host': item.1.name, 'env': item.1.env, 'database': item.1.database_name, 'phase': item.0.phase, 'result': hostvars.get('ssm_' ~ item.0.phase ~ '_' ~ item.1.name, {}).ssm_result | default({'status':'FAILED','error':'Não executado (planejamento, precheck ou barreira pós-backup).','steps':[]})}] }}"
+  loop: "{{ [{'phase':'backup','nodes':ssm_source_plan | default([])},{'phase':'restore','nodes':ssm_restore_plan | default([])}] | subelements('nodes') }}"
+- name: Calcular resultado geral
+  ansible.builtin.set_fact:
+    ssm_overall_failed: "{{ not (ssm_plan_ok | default(false)) or ssm_report_rows | length == 0 or (ssm_report_rows | rejectattr('result.status','equalto','SUCCESS') | list | length > 0) }}"

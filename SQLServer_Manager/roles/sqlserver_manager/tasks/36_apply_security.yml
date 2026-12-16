@@ -1,0 +1,141 @@
+---
+- name: Restore | Reconstruir usuários, roles, owners e permissões
+  ansible.windows.win_powershell:
+    script: |
+      {{ ssm_ps_entry }}
+      {{ ssm_ps_basic }}
+      {{ ssm_ps_sql }}
+      {{ ssm_ps_locks }}
+      {{ ssm_ps_security }}
+      {{ ssm_ps_identity }}
+      function PermissionSql($p, [bool]$Revoke=$false) {
+          $on = switch ([int]$p.class) {
+              0 { '' }
+              3 { ' ON SCHEMA::' + (Id $p.schema_name) }
+              1 { ' ON OBJECT::' + (Id $p.schema_name) + '.' + (Id $p.object_name) + $(if ($p.column_name) {' (' + (Id $p.column_name) + ')'} else {''}) }
+              default { throw 'Classe de permissão não suportada.' }
+          }
+          $grantee = Id $p.grantee
+          $grantor = Id $p.grantor
+          if ($Revoke -or $p.state -eq 'R') { return "REVOKE $($p.permission_name)$on FROM $grantee CASCADE AS $grantor;" }
+          $verb = if ($p.state -eq 'D') { 'DENY' } else { 'GRANT' }
+          $option = if ($p.state -eq 'W') { ' WITH GRANT OPTION' } else { '' }
+          return "$verb $($p.permission_name)$on TO $grantee$option AS $grantor;"
+      }
+      function Apply-Batch([string]$Database, $Commands, [string]$Phase) {
+          if (@($Commands).Count -eq 0) { return }
+          $body = @($Commands) -join "`n"
+          try {
+              Sql "BEGIN TRY BEGIN TRANSACTION;`n$body`nCOMMIT TRANSACTION; END TRY BEGIN CATCH IF @@TRANCOUNT>0 ROLLBACK TRANSACTION; THROW; END CATCH;" $Database $cfg.timeouts.restore | Out-Null
+          } catch {
+              throw "Falha na etapa $($Phase): $($_.Exception.Message)"
+          }
+      }
+      function Reconcile-Security([string]$Database, $Desired, $Restored) {
+          Assert-Security $Restored $false
+          # Nao tentar reconstruir grants internos: bloquear se diferirem do destino.
+          Compare-Section $Desired.system_permissions $Restored.system_permissions 'system_permissions'
+          Step "Permissoes internas conferidas: $(@($Desired.system_permissions).Count) registros; sem GRANT/REVOKE."
+          # dbo e um principal especial: sua associacao nativa a db_owner nao pode ser alterada.
+          # Manter na captura e na validacao final; nao ignorar divergencias ou outras roles.
+          $desiredDboMembers = @($Desired.members | Where-Object { $_.member_name -ceq 'dbo' })
+          $restoredDboMembers = @($Restored.members | Where-Object { $_.member_name -ceq 'dbo' })
+          foreach ($m in ($desiredDboMembers + $restoredDboMembers)) {
+              if ($m.role_name -cne 'db_owner') { throw "Associacao especial de dbo fora do escopo: $($m.role_name)." }
+          }
+          Compare-Section $desiredDboMembers $restoredDboMembers 'dbo_members'
+          Step "Associacao nativa dbo/db_owner conferida: $($desiredDboMembers.Count) registro(s); sem ALTER ROLE."
+          # Admite novos schemas de PRD, mas sem ownership de PRD. Schemas de HML ausentes bloqueiam a operação.
+          $expected = $Desired | ConvertTo-Json -Depth 20 -Compress | ConvertFrom-Json
+          foreach ($schema in $Restored.schemas) {
+              if (-not @($Desired.schemas | Where-Object { $_.name -ceq $schema.name }).Count) {
+                  $expected.schemas = @($expected.schemas) + [pscustomobject][ordered]@{name=$schema.name;owner_name='dbo'}
+              }
+          }
+          foreach ($schema in $Desired.schemas) {
+              if (-not @($Restored.schemas | Where-Object { $_.name -ceq $schema.name }).Count) { throw "Schema original ausente no backup: $($schema.name)" }
+          }
+          $commands = New-Object 'System.Collections.Generic.List[string]'
+          foreach ($m in $Restored.members) {
+              if ($m.member_name -ceq 'dbo' -and $m.role_name -ceq 'db_owner') { continue }
+              $commands.Add("ALTER ROLE $(Id $m.role_name) DROP MEMBER $(Id $m.member_name);")
+          }
+          # Eliminar dependências de ownership antes de excluir principais. Os grants afetados serão reconstruídos.
+          foreach ($o in $Restored.objects) { $commands.Add("ALTER AUTHORIZATION ON OBJECT::$(Id $o.schema_name).$(Id $o.object_name) TO SCHEMA OWNER;") }
+          $custom = @($Restored.users | ForEach-Object {$_.name}) + @($Restored.roles | ForEach-Object {$_.name})
+          foreach ($s in $Restored.schemas) {
+              if ($s.owner_name -cin $custom) { $commands.Add("ALTER AUTHORIZATION ON SCHEMA::$(Id $s.name) TO [dbo];") }
+          }
+          foreach ($r in $Restored.roles) { if ($r.owner_name -cne 'dbo') { $commands.Add("ALTER AUTHORIZATION ON ROLE::$(Id $r.name) TO [dbo];") } }
+          foreach ($u in $Restored.users) { $commands.Add("DROP USER $(Id $u.name);") }
+          foreach ($r in $Restored.roles) { $commands.Add("DROP ROLE $(Id $r.name);") }
+          Apply-Batch $Database $commands.ToArray() 'Remover principais e associacoes de origem'
+          Step "Principais de PRD removidos: $(@($Restored.users).Count) usuários e $(@($Restored.roles).Count) roles customizadas (serão reconstruídos conforme destino)."
+          Sql "ALTER AUTHORIZATION ON DATABASE::$(Id $Database) TO $(Id $Desired.owner_login);" | Out-Null
+          $commands.Clear()
+          foreach ($r in $Desired.roles) { $commands.Add("CREATE ROLE $(Id $r.name) AUTHORIZATION [dbo];") }
+          foreach ($u in $Desired.users) {
+              $schema = if ($u.default_schema) { ' WITH DEFAULT_SCHEMA=' + (Id $u.default_schema) } else { '' }
+              # Recriar usando o login do destino já corrige o SID (equivalente a ALTER USER WITH LOGIN).
+              $commands.Add("CREATE USER $(Id $u.name) FOR LOGIN $(Id $u.login_name)$schema;")
+          }
+          foreach ($r in $Desired.roles) { if ($r.owner_name -cne 'dbo') { $commands.Add("ALTER AUTHORIZATION ON ROLE::$(Id $r.name) TO $(Id $r.owner_name);") } }
+          Apply-Batch $Database $commands.ToArray() 'Criar usuarios e roles do destino'
+          $current = Snapshot $Database
+          $commands.Clear()
+          foreach ($s in $expected.schemas) {
+              $match = @($current.schemas | Where-Object { $_.name -ceq $s.name })
+              if ($match.Count -ne 1) { throw "Schema ausente ou ambíguo: $($s.name)" }
+              if ($match[0].owner_name -cne $s.owner_name) { $commands.Add("ALTER AUTHORIZATION ON SCHEMA::$(Id $s.name) TO $(Id $s.owner_name);") }
+          }
+          foreach ($o in $Desired.objects) { $commands.Add("ALTER AUTHORIZATION ON OBJECT::$(Id $o.schema_name).$(Id $o.object_name) TO $(Id $o.owner_name);") }
+          foreach ($m in $Desired.members) {
+              if ($m.member_name -ceq 'dbo' -and $m.role_name -ceq 'db_owner') { continue }
+              $commands.Add("ALTER ROLE $(Id $m.role_name) ADD MEMBER $(Id $m.member_name);")
+          }
+          Apply-Batch $Database $commands.ToArray() 'Reaplicar ownership e membros do destino'
+          # Grants residuais (public, guest, etc.) também precisam refletir HML. Limpar somente se houver diferença.
+          $current = Snapshot $Database
+          Assert-Security $current $true
+          $permissionEqual = $true
+          try { Compare-Section $Desired.permissions $current.permissions 'permissions' } catch { $permissionEqual = $false }
+          if (-not $permissionEqual) {
+              $commands.Clear()
+              foreach ($p in @($current.permissions | Sort-Object -Property minor_id)) { $commands.Add((PermissionSql $p $true)) }
+              Apply-Batch $Database $commands.ToArray() 'Revogar permissoes gerenciaveis residuais'
+              $commands.Clear()
+              # Primeiro níveis de database/schema/objeto, depois colunas (incluindo exceções R).
+              foreach ($p in @($Desired.permissions | Sort-Object -Property minor_id,class)) { $commands.Add((PermissionSql $p)) }
+              Apply-Batch $Database $commands.ToArray() 'Reaplicar permissoes gerenciaveis do destino'
+          }
+          $actual = Snapshot $Database
+          Validate-Snapshot $expected $actual
+          $result.security = [ordered]@{ users=@($Desired.users).Count; roles=@($Desired.roles).Count; members=@($Desired.members).Count; permissions=@($Desired.permissions).Count; source_users=@($Restored.users).Count; source_only_users=@($Restored.users | Where-Object { $_.name -cnotin @($Desired.users | ForEach-Object {$_.name}) }).Count; sid_recreated=@($Desired.users | Where-Object { $u=$_; @($Restored.users | Where-Object { $_.name -ceq $u.name -and $_.sid -cne $u.sid }).Count -gt 0 }).Count }
+          Step "Segurança reconstruída e comparada: $($result.security.users) usuários, $($result.security.roles) roles, $($result.security.permissions) permissões; SIDs divergentes recriados=$($result.security.sid_recreated)."
+          return $expected
+      }
+      try {
+          Connect-Sql
+          Assert-DatabaseLock
+          Assert-Id $stageName $state.stage_id
+          $desired = Unpack $state.desired
+          $restored = Snapshot $stageName
+          $expected = Reconcile-Security $stageName $desired $restored
+          $state.expected = Pack $expected
+      {{ ssm_ps_finish }}
+    parameters:
+      ConfigJson: '{{ ssm_effective | to_json }}'
+      StateJson: '{{ ssm_state | to_json }}'
+      CaptureSql: '{{ lookup(''file'', role_path ~ ''/files/sql/capture_security.sql'') }}'
+    error_action: stop
+    depth: 10
+  register: ssm_step
+  ignore_unreachable: true
+  ignore_errors: true
+  no_log: true
+- name: Registrar etapa | Restore | Reconstruir usuários, roles, owners e permissões
+  ansible.builtin.include_tasks: 80_collect_logs.yml
+  vars:
+    ssm_step_label: Restore | Reconstruir usuários, roles, owners e permissões
+    ssm_step_optional: false
+  when: ssm_step is not skipped
