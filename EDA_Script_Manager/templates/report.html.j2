@@ -1,0 +1,29 @@
+{% set failed = esm_failures | int %}
+{% set color = '#a72227' if failed else '#126b4d' %}
+<div style="background:#f1f5f9;padding:20px;font-family:Arial,sans-serif;color:#192d45">
+<table role="presentation" width="100%" style="max-width:890px;margin:auto;background:white;border-collapse:collapse">
+<tr><td style="padding:22px;background:#152e48;color:white">
+<div style="font-size:12px;letter-spacing:1.5px">ANSIBLE AUTOMATION PLATFORM &nbsp; / &nbsp; {{ esm_env }}</div>
+<h2 style="margin:10px 0 5px">EDA Script Manager</h2>
+{{ esm_profile.title | e }} &nbsp; · &nbsp; {{ esm_action | upper }}</td></tr>
+<tr><td style="padding:18px 22px;line-height:1.6;font-size:14px">
+<strong style="color:{{ color }}">{{ 'FALHA' if failed else 'SUCESSO' }}</strong>
+&nbsp; {{ esm_rows | length }} servidor(es) &nbsp; · &nbsp; {{ esm_rows | length - failed }} com sucesso &nbsp; · &nbsp; {{ failed }} com falha<br>
+<b>Executor</b> &nbsp; {{ awx_user_name | default(tower_user_name | default('Execução local'), true) | e }} &nbsp; · &nbsp; <b>Job</b> &nbsp; {{ awx_job_id | default(tower_job_id | default('—')) | e }}<br>
+<b>Motivo</b> &nbsp; {{ esm_reason | default('', true) | trim | default('Consulta', true) | e }}<br>
+<b>Horário de Brasília</b> &nbsp; {{ esm_start }} a {{ esm_end }}
+</td></tr>
+<tr><td style="padding:0 22px 20px">
+<table width="100%" cellpadding="9" style="font-size:13px;text-align:left;border-collapse:collapse">
+<tr style="background:#e7eff6;color:#254461">
+{% for label in ['Servidor','Script','Configuração','Cron','Resultado'] %}<th>{{ label }}</th>{% endfor %}
+</tr>
+{% for row in esm_rows %}
+<tr style="background:{{ loop.cycle('#ffffff','#f5f8fb') }}">
+<td>{{ row.host | e }}</td><td>{{ row.script | e }}</td><td>{{ row.config | e }}</td><td>{{ row.cron | e }}</td>
+<td style="color:{{ '#126b4d' if row.ok else '#a72227' }}"><b>{{ 'Sucesso' if row.ok else 'Falha' }}</b><br>{{ row.detail | e }}</td>
+</tr>
+{% endfor %}
+</table></td></tr>
+<tr><td style="background:#e7eff6;padding:14px 22px;font-size:12px">O relatório mostra o estado local do monitor. Confira a entrega dos eventos no EDA.</td></tr>
+</table></div>

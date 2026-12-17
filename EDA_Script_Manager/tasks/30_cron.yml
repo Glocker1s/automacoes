@@ -1,0 +1,70 @@
+---
+- name: Validar instalação e posição de leitura antes de ativar o cron
+  ansible.builtin.shell: |
+    set -eu
+    test -x {{ cfg.script }}
+    test "$(stat -c '%a:%U' {{ cfg.script }})" = "750:root"
+    /bin/bash -n {{ cfg.script }}
+    /bin/bash -n {{ cfg.config }}
+    test "$(stat -c '%a:%U' {{ cfg.config }})" = "600:root"
+    test -f {{ rotate_path }}
+    test -s {{ cfg.state }}
+    read -r source_log position < {{ cfg.state }}
+    [[ "$source_log" == {{ target.log | quote }} && "$position" =~ ^[0-9]+$ ]]
+  args:
+    executable: /bin/bash
+  changed_when: false
+  when: esm_action != 'disable'
+
+- name: Exigir cron existente em ações de habilitação e desabilitação
+  ansible.builtin.command: "test -f {{ cron_path }}"
+  changed_when: false
+  when: esm_action != 'deploy'
+
+- name: Retomar no fim do log somente se o cron estava desabilitado
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cron={{ cron_path | quote }}
+    state={{ cfg.state | quote }}
+    log={{ target.log | quote }}
+    [[ -f "$cron" ]] || exit 0
+
+    # Reconhece as entradas comentadas do Manager mesmo após mudar a frequência.
+    paused=$(awk -v script={{ cfg.script | quote }} '
+      /^[[:space:]]*#\*/ && index($0, script) {disabled=1}
+      /^[[:space:]]*[^#[:space:]]/ {active=1}
+      END {if (disabled && !active) print "yes"}
+    ' "$cron")
+    [[ "$paused" == yes ]] || exit 0
+
+    # Um monitor iniciado antes do disable pode ainda estar processando um lote.
+    exec 9>>"$state.lock"
+    flock -w 15 9 || { echo "Monitor ocupado. Tente reativar após a execução terminar." >&2; exit 1; }
+    read -r source_log position < "$state"
+    [[ "$source_log" == "$log" && "$position" =~ ^[0-9]+$ ]]
+    total=$(wc -l < "$log")
+    [[ "$position" != "$total" ]] || exit 0
+
+    tmp=$(mktemp "$state.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s %s\n' "$log" "$total" > "$tmp"
+    mv -f -- "$tmp" "$state"
+    echo "Posição de leitura ajustada de $position para $total."
+  args:
+    executable: /bin/bash
+  register: esm_resume
+  changed_when: esm_resume.stdout | length > 0
+  when:
+    - esm_action in ['enable', 'deploy']
+    - esm_installed.stdout == 'managed'
+    - profile.skip_backlog_on_resume | default(false) | bool
+
+- name: Gravar os disparos do perfil em uma única atualização do cron dedicado
+  ansible.builtin.copy:
+    dest: "{{ cron_path }}"
+    owner: root
+    group: root
+    mode: '0644'
+    content: >-
+      {{ cron_active | regex_replace('(?m)^[*]', '#*')
+         if esm_action == 'disable' else cron_active }}

@@ -1,0 +1,67 @@
+---
+- name: Preparar diretórios privados do monitor
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  loop:
+    - "{{ cfg.config | dirname }}"
+    - "{{ cfg.state | dirname }}"
+
+- name: Registrar a propriedade da instalação
+  ansible.builtin.copy:
+    dest: "{{ marker }}"
+    content: "{{ cfg.id }}\n"
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Instalar o script validando a sintaxe antes da troca
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/{{ profile.source }}"
+    dest: "{{ cfg.script }}"
+    owner: root
+    group: root
+    mode: '0750'
+    validate: /bin/bash -n %s
+  register: esm_script_copy
+
+- name: Gerar configuração privada usando a credencial do ambiente
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/{{ profile.env_template }}"
+    dest: "{{ cfg.config }}"
+    owner: root
+    group: root
+    mode: '0600'
+    validate: /bin/bash -n %s
+  no_log: true
+  diff: false
+  register: esm_config_copy
+
+- name: Criar log operacional sem alterar datas em novos deploys
+  ansible.builtin.file:
+    path: "{{ runlog }}"
+    state: touch
+    owner: root
+    group: root
+    mode: '0600'
+    modification_time: preserve
+    access_time: preserve
+
+- name: Configurar rotação apenas do log operacional
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/logrotate.j2"
+    dest: "{{ rotate_path }}"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Inicializar a posição no final do log somente se não existir state
+  ansible.builtin.command:
+    argv: ["{{ cfg.script }}"]
+    creates: "{{ cfg.state }}"
+  environment:
+    ENV_FILE: "{{ cfg.config }}"
+  no_log: true

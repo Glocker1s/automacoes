@@ -1,0 +1,44 @@
+---
+- name: Adicionar somente a VM de simulação ao inventário temporário
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Cadastrar a VM de LAB para este job
+      ansible.builtin.add_host:
+        name: "192.168.122.34"
+        ansible_host: "192.168.122.34"
+        ansible_connection: ssh
+      changed_when: false
+
+- name: Acrescentar uma amostra de CPU apenas no log de LAB
+  hosts: "192.168.122.34"
+  gather_facts: false
+  become: true
+  vars:
+    lab_cpu: 12
+    lab_instance: valemobi_master
+  tasks:
+    - name: Ler o perfil de LAB do monitor de CPU
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../vars/pg_cpu_postmaster.yml"
+        name: simulation
+
+    - name: Conferir a VM e os parâmetros antes da simulação
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname in simulation.environments.LAB.hosts
+          - (ansible_host | default(inventory_hostname)) == '192.168.122.34'
+          - lab_cpu | string is match('^(0|[1-9][0-9]{0,2})$')
+          - lab_instance is match('^[a-zA-Z0-9_.-]+$')
+    - name: Gravar uma linha de teste no log do simulador
+      ansible.builtin.script:
+        cmd: "sim_postmaster.sh once {{ lab_cpu | int }} {{ lab_instance | quote }}"
+        executable: /bin/bash
+      environment:
+        LOG_FILE: "{{ simulation.environments.LAB.hosts[inventory_hostname].log }}"
+      register: lab_sample
+    - name: Mostrar amostra gerada
+      ansible.builtin.debug:
+        msg: "{{ lab_sample.stdout | trim }}"
