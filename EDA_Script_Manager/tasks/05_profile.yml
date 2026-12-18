@@ -1,0 +1,113 @@
+---
+- name: Validar identificador, script e servidores do perfil
+  ansible.builtin.assert:
+    that:
+      - esm_profile.title is string and esm_profile.title | trim | length > 0
+      - esm_profile.source is string and esm_profile.source is match('^[a-zA-Z0-9_][a-zA-Z0-9_./-]*\Z')
+      - "'..' not in esm_profile.source.split('/')"
+      - cfg.id is string and cfg.id is match('^[a-zA-Z0-9_][a-zA-Z0-9_-]*\Z')
+      - cfg.script is string and cfg.script is match(path_pattern)
+      - cfg.hosts is mapping and cfg.hosts | length > 0
+      - cfg.hosts.values() | reject('mapping') | list | length == 0
+      - esm_profile.conflict_pattern is not defined or (esm_profile.conflict_pattern is string and esm_profile.conflict_pattern | trim | length > 0)
+    quiet: true
+    fail_msg: "Confira title, source, id, script e hosts. Para um host sem opções, use {}."
+
+- name: Validar os recursos opcionais do ambiente
+  ansible.builtin.assert:
+    that:
+      - (esm_profile.env_template is defined) == (cfg.config is defined)
+      - esm_profile.env_template is not defined or (esm_profile.env_template is string and esm_profile.env_template is match('^[a-zA-Z0-9_][a-zA-Z0-9_./-]*\Z') and '..' not in esm_profile.env_template.split('/'))
+      - cfg.config is not defined or (cfg.config is string and cfg.config is match(path_pattern))
+      - cfg.state is not defined or (cfg.state is string and cfg.state is match(path_pattern))
+      - esm_profile.event_stream is not defined or esm_profile.event_stream is boolean
+      - not (esm_profile.event_stream | default(false)) or cfg.config is defined
+      - esm_profile.skip_backlog_on_resume is not defined or esm_profile.skip_backlog_on_resume is boolean
+      - not (esm_profile.skip_backlog_on_resume | default(false)) or cfg.state is defined
+      - private_paths | map('dirname') | intersect(['/', '/etc', '/usr', '/var', '/var/lib', '/var/log', '/opt', '/tmp', '/root', '/home', '/usr/local', '/usr/local/sbin', '/usr/local/bin']) | length == 0
+      - (private_paths + [cfg.script]) | intersect(['/etc/cron.d/' ~ cfg.id, '/etc/logrotate.d/' ~ cfg.id, '/var/log/' ~ cfg.id ~ '.log']) | length == 0
+      - (private_paths + [cfg.script]) | unique | length == (private_paths | length + 1)
+    quiet: true
+    fail_msg: >-
+      Confira o perfil de {{ esm_monitor }} em {{ esm_env }}. Configure env_template e config juntos.
+      Use diretórios privados para config e state e caminhos distintos.
+      skip_backlog_on_resume habilitado exige state. Event Stream exige configuração.
+  vars:
+    private_paths: "{{ [cfg.config | default(''), cfg.state | default('')] | reject('equalto', '') | list }}"
+
+- name: Conferir os arquivos de origem antes do deploy
+  ansible.builtin.assert:
+    that:
+      - (playbook_dir ~ '/files/' ~ esm_profile.source) is file
+      - esm_profile.env_template is not defined or (playbook_dir ~ '/templates/' ~ esm_profile.env_template) is file
+    quiet: true
+    fail_msg: "Script ou template do perfil ausente no projeto. Confira files e templates."
+  when: esm_action == 'deploy'
+
+- name: Permitir um único tipo de agendamento ou instalação manual
+  ansible.builtin.assert:
+    that: esm_profile.seconds is not defined or esm_profile.schedule is not defined
+    quiet: true
+    fail_msg: "Defina somente um agendamento, seconds ou schedule. Para instalação manual, omita ambos."
+
+- name: Validar os segundos de execução de cada minuto
+  ansible.builtin.assert:
+    that:
+      - esm_profile.seconds is sequence and esm_profile.seconds is not string and esm_profile.seconds is not mapping
+      - offsets | length > 0
+      - offsets | reject('integer') | list | length == 0
+      - offsets | min >= 0 and offsets | max <= 59
+      - offsets | unique | length == offsets | length
+    quiet: true
+    fail_msg: "seconds exige uma lista de inteiros únicos de 0 a 59."
+  vars:
+    offsets: "{{ esm_profile.seconds }}"
+  when: esm_profile.seconds is defined
+
+- name: Validar a expressão cron antes de conectar aos servidores
+  when: esm_profile.schedule is defined
+  block:
+    - name: Exigir cinco campos cron em uma linha
+      ansible.builtin.assert:
+        that:
+          - esm_profile.schedule is string
+          - esm_profile.schedule is match('^[a-zA-Z0-9*,/ \t-]+\Z')
+          - esm_profile.schedule.split() | length == 5
+        quiet: true
+        fail_msg: "schedule exige cinco campos em uma linha, sem usuário ou comando."
+
+    - name: Conferir valores, intervalos e passos de cada campo
+      ansible.builtin.assert:
+        that:
+          - item.1 is match(entry_pattern)
+          - 1 <= step | int <= item.0.high - item.0.low + 1
+          - bounds[0] == '*' or item.0.low <= start | int <= end | int <= item.0.high
+        quiet: true
+        fail_msg: "Valor inválido em {{ item.0.name }} do schedule ({{ item.1 }})."
+      loop: "{{ (limits | subelements('entries')) if esm_profile.schedule is defined else [] }}"
+      loop_control:
+        label: "{{ item.0.name }} ({{ item.1 }})"
+      vars:
+        fields: "{{ esm_profile.schedule.upper().split() }}"
+        months: {JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12}
+        days: {SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6}
+        limits:
+          - {name: minuto, low: 0, high: 59, entries: "{{ fields[0].split(',') }}"}
+          - {name: hora, low: 0, high: 23, entries: "{{ fields[1].split(',') }}"}
+          - {name: dia do mês, low: 1, high: 31, entries: "{{ fields[2].split(',') }}"}
+          - {name: mês, low: 1, high: 12, names: "{{ months }}", entries: "{{ fields[3].split(',') }}"}
+          - {name: dia da semana, low: 0, high: 7, names: "{{ days }}", entries: "{{ fields[4].split(',') }}"}
+        value_pattern: '(?:[0-9]{1,2}|[A-Z]{3})'
+        entry_pattern: '^({{ value_pattern }}|(\*|{{ value_pattern }}-{{ value_pattern }})(/[0-9]{1,2})?)\Z'
+        bounds: "{{ item.1.split('/')[0].split('-') }}"
+        step: "{{ item.1.split('/')[1] | default(1) }}"
+        names: "{{ item.0.names | default({}) }}"
+        start: "{{ names.get(bounds[0], bounds[0] | int(-1)) }}"
+        end: "{{ names.get(bounds[-1], bounds[-1] | int(-1)) }}"
+
+- name: Definir agendamento e uso de Event Stream
+  ansible.builtin.set_fact:
+    esm_cron_schedule: >-
+      {{ (esm_profile.schedule.split() | join(' ')) if esm_profile.schedule is defined
+         else ('* * * * *' if esm_profile.seconds is defined else '') }}
+    esm_uses_stream: "{{ esm_profile.event_stream | default(cfg.config is defined) }}"

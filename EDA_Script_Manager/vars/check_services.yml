@@ -1,0 +1,10 @@
+---
+title: Verificação do serviço crond
+source: check_services/check_services.sh
+#schedule: "*/2 * * * *"
+environments:
+  LAB:
+    id: esm_check_services_lab
+    script: /usr/local/sbin/esm_check_services_lab.sh
+    hosts:
+      "192.168.122.34": {}

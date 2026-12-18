@@ -1,0 +1,12 @@
+---
+title: Uso do disco raiz
+source: disk_usage/disk_usage.sh
+env_template: disk_usage.env.j2
+seconds: [0]
+environments:
+  LAB:
+    id: esm_disk_usage_lab
+    script: /usr/local/sbin/esm_disk_usage_lab.sh
+    config: /etc/esm_disk_usage_lab/disk_usage.env
+    hosts:
+      "192.168.122.34": {}

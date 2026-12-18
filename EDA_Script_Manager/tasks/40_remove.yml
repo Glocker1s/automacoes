@@ -1,0 +1,40 @@
+---
+- name: Remover a instalação gerenciada respeitando o lock quando houver state
+  ansible.builtin.shell: |
+    set -eu
+    config_dir={{ manager_dir | quote }}
+    marker={{ marker | quote }}
+
+    {% if cfg.state is defined %}
+    state={{ cfg.state | quote }}
+    # Se o monitor ainda estiver lendo o log, não iniciar uma remoção parcial.
+    if [[ -d "$(dirname "$state")" ]]; then
+      exec 9>>"$state.lock"
+      flock -w 15 9 || {
+        echo "Monitor ocupado. Tente remover após o término da execução." >&2
+        exit 1
+      }
+    fi
+
+    {% endif %}
+    # O marcador é o último arquivo da instalação a sair, permitindo nova tentativa.
+    rm -f -- {{ cron_path | quote }}
+    rm -f -- {{ cfg.script | quote }} {{ rotate_path | quote }}
+    {% if cfg.config is defined %}
+    rm -f -- {{ cfg.config | quote }}
+    {% endif %}
+    {% if cfg.state is defined %}
+    {% if profile.skip_backlog_on_resume | default(false) | bool %}
+    rm -f -- "$state"
+    {% endif %}
+    rm -f -- "$state.lock"
+    {% endif %}
+    rm -f -- "$marker"
+
+    # Nunca remover recursivamente nem apagar arquivos de terceiros.
+    if [[ "$(stat -c '%a:%U' "$config_dir")" == "700:root" ]]; then
+      rmdir --ignore-fail-on-non-empty -- "$config_dir"
+    fi
+  args:
+    executable: /bin/bash
+  when: esm_installed.stdout == 'managed'

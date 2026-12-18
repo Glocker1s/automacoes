@@ -1,0 +1,85 @@
+---
+- name: Retirar agendamento anterior ao mudar para instalação sem cron
+  ansible.builtin.shell: |
+    set -eu
+    for f in {{ cron_path | quote }} {{ rotate_path | quote }}; do
+      if [ -f "$f" ]; then
+        rm -f -- "$f"
+        echo "Removido $f"
+      fi
+    done
+  args:
+    executable: /bin/bash
+  register: esm_schedule_cleanup
+  changed_when: esm_schedule_cleanup.stdout | length > 0
+  when: not has_cron and esm_installed.stdout == 'managed'
+
+- name: Preparar diretórios privados do monitor
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  loop: "{{ private_dirs }}"
+
+- name: Registrar a propriedade da instalação
+  ansible.builtin.copy:
+    dest: "{{ marker }}"
+    content: "{{ cfg.id }}\n"
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Instalar o script validando a sintaxe antes da troca
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/{{ profile.source }}"
+    dest: "{{ cfg.script }}"
+    owner: root
+    group: root
+    mode: '0750'
+    validate: /bin/bash -n %s
+  register: esm_script_copy
+
+- name: Gerar configuração privada quando o perfil usa um template
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/{{ profile.env_template }}"
+    dest: "{{ cfg.config }}"
+    owner: root
+    group: root
+    mode: '0600'
+    validate: /bin/bash -n %s
+  no_log: true
+  diff: false
+  register: esm_config_copy
+  when: cfg.config is defined
+
+- name: Criar log operacional sem alterar datas em novos deploys
+  ansible.builtin.file:
+    path: "{{ runlog }}"
+    state: touch
+    owner: root
+    group: root
+    mode: '0600'
+    modification_time: preserve
+    access_time: preserve
+  when: has_cron
+
+- name: Configurar rotação apenas do log operacional
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/logrotate.j2"
+    dest: "{{ rotate_path }}"
+    owner: root
+    group: root
+    mode: '0644'
+  when: has_cron
+
+- name: Inicializar a posição no final do log somente se não existir state
+  ansible.builtin.command:
+    argv: ["{{ cfg.script }}"]
+    creates: "{{ cfg.state }}"
+  environment: >-
+    {{ {'ENV_FILE': cfg.config} if cfg.config is defined
+       else {'STATE': cfg.state, 'LOG_FILE': target.log} }}
+  no_log: true
+  when: has_cron and cfg.state is defined

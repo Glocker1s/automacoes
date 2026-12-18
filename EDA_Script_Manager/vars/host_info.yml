@@ -1,0 +1,9 @@
+---
+title: Informações do servidor
+source: host_info/host_info.sh
+environments:
+  LAB:
+    id: esm_host_info_lab
+    script: /usr/local/sbin/esm_host_info_lab.sh
+    hosts:
+      "192.168.122.34": {}

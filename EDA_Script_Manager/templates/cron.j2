@@ -1,0 +1,9 @@
+# Gerenciado pelo EDA Script Manager
+{% set start = '[*0-9]' if profile.schedule is defined else '[*]' %}
+{% set state_arg = ('STATE=' ~ cfg.state ~ ' ') if cfg.state is defined else '' %}
+{% set log_arg = ('LOG_FILE=' ~ (target.log | quote) ~ ' ') if target.log is defined else '' %}
+{% set env_args = ('ENV_FILE=' ~ cfg.config ~ ' ') if cfg.config is defined else state_arg ~ log_arg %}
+{% for offset in profile.seconds | default([0]) %}
+{% set wait = ('sleep ' ~ offset ~ ' && ') if offset | int > 0 else '' %}
+{{ hostvars['localhost'].esm_cron_schedule }} root {{ wait }}grep -q '^[[:space:]]*{{ start }}' {{ cron_path }} && {{ env_args }}{{ cfg.script }} >> {{ runlog }} 2>&1
+{% endfor %}

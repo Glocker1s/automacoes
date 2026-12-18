@@ -1,0 +1,61 @@
+{
+  "name": "EDA Script Manager LAB",
+  "description": "PostgreSQL CPU Postmaster",
+  "spec": [
+    {
+      "question_name": "Ação",
+      "question_description": "Deploy instala ou atualiza e ativa o cron. Remove preserva state e logs.",
+      "required": true,
+      "type": "multiplechoice",
+      "variable": "esm_action",
+      "choices": "status\ndeploy\nenable\ndisable\nremove",
+      "default": "status",
+      "min": 1,
+      "max": 1024
+    },
+    {
+      "question_name": "Monitoramento",
+      "question_description": "Perfil do monitor",
+      "required": true,
+      "type": "multiplechoice",
+      "variable": "esm_monitor",
+      "choices": "pg_cpu_postmaster",
+      "default": "pg_cpu_postmaster",
+      "min": 1,
+      "max": 1024
+    },
+    {
+      "question_name": "Ambiente",
+      "question_description": "Somente laboratório",
+      "required": true,
+      "type": "multiplechoice",
+      "variable": "esm_env",
+      "choices": "LAB",
+      "default": "LAB",
+      "min": 1,
+      "max": 1024
+    },
+    {
+      "question_name": "Servidores",
+      "question_description": "Nomes exatos cadastrados no perfil do ambiente, separados por vírgula ou linha.",
+      "required": true,
+      "type": "textarea",
+      "variable": "survey_hosts",
+      "choices": "",
+      "default": "192.168.122.34",
+      "min": 1,
+      "max": 1024
+    },
+    {
+      "question_name": "Motivo",
+      "question_description": "Opcional para status. Obrigatório para deploy, enable, disable e remove.",
+      "required": false,
+      "type": "text",
+      "variable": "esm_reason",
+      "choices": "",
+      "default": "",
+      "min": 0,
+      "max": 1024
+    }
+  ]
+}

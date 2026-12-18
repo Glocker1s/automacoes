@@ -1,0 +1,210 @@
+---
+- name: Validar solicitação no Controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars_files:
+    - defaults/main.yml
+  tasks:
+    - name: Validar parâmetros da solicitação
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - esm_action in ['status', 'deploy', 'enable', 'disable', 'remove']
+          - survey_hosts is string
+          - esm_action == 'status' or (esm_reason is string and esm_reason | trim | length > 0)
+        fail_msg: "Confira a ação e o formato dos servidores. O motivo é obrigatório exceto em status. Não use --check."
+
+    - name: Validar o nome do monitoramento
+      ansible.builtin.assert:
+        that:
+          - esm_monitor is string
+          - esm_monitor is match('^[a-zA-Z0-9_]+\Z')
+        quiet: true
+        fail_msg: "Monitoramento inválido. Use apenas letras de A a Z, números e sublinhado, sem extensão."
+
+    - name: Conferir se o perfil está no projeto
+      ansible.builtin.assert:
+        that:
+          - (playbook_dir ~ '/vars/' ~ esm_monitor ~ '.yml') is file
+        quiet: true
+        fail_msg: "Perfil vars/{{ esm_monitor }}.yml não encontrado. Confira o Survey e a sincronização do projeto."
+
+    - name: Carregar o perfil selecionado
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/vars/{{ esm_monitor }}.yml"
+        name: esm_profile
+
+    - name: Validar o ambiente no perfil do monitoramento
+      ansible.builtin.assert:
+        that:
+          - esm_env is string
+          - esm_env | trim | length > 0
+          - esm_env in ambientes
+        quiet: true
+        fail_msg: >-
+          Ambiente '{{ esm_env }}' inválido para {{ esm_monitor }}.
+          Ambientes disponíveis no perfil: {{ ambientes.keys() | join(', ') | default('nenhum', true) }}.
+      vars:
+        ambientes: "{{ esm_profile.environments if esm_profile.environments is mapping else {} }}"
+
+    - name: Validar o perfil antes de conectar aos servidores
+      ansible.builtin.include_tasks: tasks/05_profile.yml
+      vars:
+        cfg: "{{ esm_profile.environments[esm_env] }}"
+        path_pattern: '^/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\Z'
+
+    - name: Exigir agendamento para as ações de controle do cron
+      ansible.builtin.assert:
+        that: esm_cron_schedule | length > 0
+        fail_msg: "Perfil sem agendamento. Para usar enable ou disable, defina seconds ou schedule e execute deploy."
+        quiet: true
+      when: esm_action in ['enable', 'disable']
+
+    - name: Restringir a exceção de validação TLS ao laboratório
+      ansible.builtin.assert:
+        that:
+          - esm_env == 'LAB' or not (esm_lab_tls_insecure | bool)
+        quiet: true
+        fail_msg: "A opção esm_lab_tls_insecure só pode ser habilitada em LAB."
+
+    - name: Exigir servidores explícitos para remover em PRD
+      ansible.builtin.assert:
+        that:
+          - survey_hosts | trim | length > 0
+        quiet: true
+        fail_msg: "Para remover em PRD, informe os servidores em survey_hosts."
+      when: esm_env == 'PRD' and esm_action == 'remove'
+
+    - name: Selecionar os servidores informados ou todos os do ambiente
+      ansible.builtin.set_fact:
+        esm_targets: >-
+          {{ (esm_profile.environments[esm_env].hosts.keys() | list)
+             if (survey_hosts | trim == '')
+             else ((survey_hosts | regex_replace('[,;\s]+', ' ')).split()
+                   | unique(case_sensitive=true) | list) }}
+        esm_start: "{{ lookup('pipe', 'TZ=America/Sao_Paulo date +%d/%m/%Y-%H:%M:%S') }}"
+
+    - name: Permitir apenas servidores cadastrados no perfil do ambiente
+      ansible.builtin.assert:
+        that:
+          - esm_targets | length > 0
+          - esm_targets | difference(esm_profile.environments[esm_env].hosts.keys() | list) | length == 0
+          - esm_targets | intersect(groups.keys() | list) | length == 0
+          - esm_targets | reject('match', '^[a-zA-Z0-9_.-]+$') | list | length == 0
+        fail_msg: >-
+          A seleção deve conter servidores do perfil. Confira os nomes, sem grupos ou curingas.
+          Fora de {{ esm_env }} {{ esm_targets | difference(esm_profile.environments[esm_env].hosts.keys() | list) }}.
+
+    - name: Exigir um log de origem quando houver controle de posição
+      ansible.builtin.assert:
+        that:
+          - cfg.state is not defined or (logs | length == esm_targets | length)
+          - logs | reject('string') | list | length == 0
+          - logs | reject('match', '^/[a-zA-Z0-9_./-]+\Z') | list | length == 0
+        quiet: true
+        fail_msg: "Confira log nos hosts selecionados. Com state, cada servidor precisa de um caminho de log absoluto."
+      vars:
+        cfg: "{{ esm_profile.environments[esm_env] }}"
+        logs: "{{ esm_targets | map('extract', cfg.hosts) | selectattr('log', 'defined') | map(attribute='log') | list }}"
+
+    - name: Selecionar o Event Stream do ambiente e do monitor
+      when: esm_action == 'deploy' and esm_uses_stream | bool
+      block:
+        - name: Obter URL e token da combinação solicitada
+          ansible.builtin.set_fact:
+            _esm_stream: "{{ {'url': selected['url'], 'token': selected['token']} }}"
+            cacheable: false
+          vars:
+            streams: "{{ lookup('ansible.builtin.env', 'ESM_EVENT_STREAMS') | ansible.builtin.from_yaml }}"
+            selected: "{{ streams[esm_env][esm_monitor] }}"
+          no_log: true
+
+        - name: Validar a URL HTTPS e o token sem expor os valores
+          ansible.builtin.assert:
+            that:
+              - _esm_stream.url is string
+              - _esm_stream.url is match('^https://[^\s/?#@]+/(?:[^\s?#]*/)?post/?\Z')
+              - (_esm_stream.url | urlsplit('hostname')) | default('', true) | length > 0
+              - (_esm_stream.url | urlsplit('port')) != 0
+              - _esm_stream.token is string
+              - _esm_stream.token is match('^[^\s\x00-\x1f\x7f]+\Z')
+              - _esm_stream.token | lower != 'bearer'
+            quiet: true
+          no_log: true
+      rescue:
+        - name: Interromper o deploy antes de acessar os servidores
+          ansible.builtin.fail:
+            msg: >-
+              Confira a credencial ESM_EVENT_STREAMS para {{ esm_env }} / {{ esm_monitor }}.
+              Use YAML com o ambiente e monitor exatos, url HTTPS terminada em /post/
+              e token em texto, sem espaços ou prefixo Bearer.
+
+    - name: Criar os hosts selecionados em memória para o job
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        ansible_host: "{{ esm_profile.environments[esm_env].hosts[item].ansible_host | default(item) }}"
+        ansible_connection: ssh
+      loop: "{{ esm_targets }}"
+      changed_when: false
+
+- name: Gerenciar o monitor em paralelo
+  hosts: "{{ hostvars['localhost'].esm_targets | default([]) }}"
+  gather_facts: false
+  become: true
+  strategy: free
+  vars_files:
+    - defaults/main.yml
+  vars:
+    profile: "{{ hostvars['localhost'].esm_profile }}"
+    cfg: "{{ profile.environments[esm_env] }}"
+    target: "{{ cfg.hosts[inventory_hostname] }}"
+    cron_path: "/etc/cron.d/{{ cfg.id }}"
+    rotate_path: "/etc/logrotate.d/{{ cfg.id }}"
+    runlog: "/var/log/{{ cfg.id }}.log"
+    has_cron: "{{ hostvars['localhost'].esm_cron_schedule | length > 0 }}"
+    cron_active: "{{ lookup('template', playbook_dir ~ '/templates/cron.j2') }}"
+    manager_dir: "{{ (cfg.config | dirname) if cfg.config is defined else '/var/lib/eda_script_manager/' ~ cfg.id }}"
+    marker: "{{ manager_dir }}/.{{ cfg.id }}.managed"
+    private_dirs: "{{ ([manager_dir] + ([cfg.state | dirname] if cfg.state is defined else [])) | unique | list }}"
+    managed_files: "{{ [marker, cfg.script, rotate_path, cron_path] + ([cfg.config] if cfg.config is defined else []) }}"
+    state_files: "{{ [cfg.state, cfg.state ~ '.lock'] if cfg.state is defined else [] }}"
+  tasks:
+    - name: Executar ação e isolar falhas por host
+      block:
+        - ansible.builtin.include_tasks: tasks/10_validate.yml
+
+        - ansible.builtin.include_tasks: tasks/20_deploy.yml
+          when: esm_action == 'deploy'
+
+        - ansible.builtin.include_tasks: tasks/30_cron.yml
+          when: has_cron and esm_action in ['deploy', 'enable', 'disable']
+
+        - ansible.builtin.include_tasks: tasks/40_remove.yml
+          when: esm_action == 'remove'
+
+        - ansible.builtin.include_tasks: tasks/50_status.yml
+      rescue:
+        - name: Registrar a etapa com falha sem publicar dados sensíveis
+          ansible.builtin.set_fact:
+            esm_result:
+              ok: false
+              script: "—"
+              config: "—"
+              cron: "—"
+              detail: >-
+                {{ ansible_failed_task.name ~
+                ((' — ' ~ (ansible_failed_result.stderr | trim | truncate(200)))
+                 if ansible_failed_task.action == 'ansible.builtin.shell'
+                 and (ansible_failed_result.stderr | default('') | trim | length > 0) else '') }}
+
+- name: Consolidar resultados e publicar o relatório
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars_files:
+    - defaults/main.yml
+  tasks:
+    - ansible.builtin.include_tasks: tasks/60_build_report.yml
