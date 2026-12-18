@@ -1,7 +1,0 @@
----
-esm_action: status
-esm_env: LAB
-esm_monitor: pg_cpu_postmaster
-esm_reason: ""
-survey_hosts: ""
-esm_lab_tls_insecure: false

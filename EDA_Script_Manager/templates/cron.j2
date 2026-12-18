@@ -1,4 +1,0 @@
-# Gerenciado pelo EDA Script Manager
-{% for offset in profile.seconds %}
-* * * * * root {{ ('sleep ' ~ offset ~ ' && ') if offset | int > 0 else '' }}grep -q '^[[:space:]]*[*]' {{ cron_path }} && ENV_FILE={{ cfg.config }} {{ cfg.script }} >> {{ runlog }} 2>&1
-{% endfor %}
