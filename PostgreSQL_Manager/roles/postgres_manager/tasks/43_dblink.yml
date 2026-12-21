@@ -32,7 +32,29 @@
 - name: DBLink | Processar configuração
   when:
     - pgm_dblink_should_run | bool
+  vars:
+    _pgm_catalog: "{{ lookup('ansible.builtin.env', 'PGM_DBLINK_CREDENTIALS') | ansible.builtin.from_yaml }}"
+    _pgm_env_entries: "{{ _pgm_catalog.get(pgm_env | lower, {}) }}"
+    _pgm_login: >-
+      {{
+        _pgm_env_entries[item.credential_key]
+        if item.credential_key in _pgm_env_entries
+        else _pgm_catalog.get('default', {}).get(item.credential_key, {})
+      }}
   block:
+
+    - name: DBLink | Conferir estrutura do profile
+      ansible.builtin.assert:
+        that:
+          - pgm_db_cfg.dblink.user_var is undefined
+          - pgm_db_cfg.dblink.password_var is undefined
+          - pgm_dblink_user_mappings is sequence
+          - pgm_dblink_user_mappings is not string
+          - pgm_dblink_user_mappings is not mapping
+        quiet: true
+        fail_msg: >-
+          Confira dblink no ambiente {{ pgm_env }}. Use uma lista user_mappings
+          com server_name, local_user e credential_key. Remova user_var e password_var.
 
     - name: DBLink | Resolver nomes dos servers
       ansible.builtin.set_fact:
@@ -48,7 +70,8 @@
           - (pgm_env | lower) in item.environments
           - item.environments[pgm_env | lower] is mapping
           - item.environments[pgm_env | lower].host | default('') | string | trim | length > 0
-          - item.environments[pgm_env | lower].port | default('') | string | trim | length > 0
+          - (item.environments[pgm_env | lower].port | default('') | string) is match('^[0-9]{1,5}$')
+          - 1 <= (item.environments[pgm_env | lower].port | int) <= 65535
           - item.environments[pgm_env | lower].dbname | default('') | string | trim | length > 0
         fail_msg: >-
           Configuração inválida para Foreign Server
@@ -64,17 +87,52 @@
           - item.server_name in pgm_dblink_server_names
           - item.local_user is defined
           - item.local_user | string | trim | length > 0
-          - item.user_var is defined
-          - item.password_var is defined
-          - lookup('ansible.builtin.vars', item.user_var, default='') | string | length > 0
-          - lookup('ansible.builtin.vars', item.password_var, default='') | string | length > 0
+          - item.credential_key is defined
+          - item.credential_key is string
+          - item.credential_key is match('^[A-Za-z0-9_.-]+$')
+          - item.user_var is undefined
+          - item.password_var is undefined
         fail_msg: >-
           User Mapping inválido para
           {{ item.local_user | default('usuário não informado') }}
           -> {{ item.server_name | default('server não informado') }}.
+          Informe server_name, local_user e credential_key. Remova user_var e password_var.
       loop: "{{ pgm_dblink_user_mappings }}"
       loop_control:
         label: "{{ item.local_user | default('?') }} -> {{ item.server_name | default('?') }}"
+
+    - name: DBLink | Verificar as credenciais dos mappings
+      block:
+        - name: DBLink | Verificar usuário e senha sem imprimir valores
+          ansible.builtin.assert:
+            that:
+              - _pgm_catalog is mapping
+              - _pgm_env_entries is mapping
+              - _pgm_catalog.get('default', {}) is mapping
+              - _pgm_login is mapping
+              - _pgm_login['user'] is defined and _pgm_login['user'] is string
+              - _pgm_login['password'] is defined and _pgm_login['password'] is string
+              - _pgm_login['user'] | trim | length > 0
+              - _pgm_login['password'] | trim | length > 0
+              - _pgm_login['user'] is not search('[\r\n\x00]')
+              - _pgm_login['password'] is not search('[\r\n\x00]')
+              - _pgm_login['user'] != 'PREENCHER' and _pgm_login['password'] != 'PREENCHER'
+            quiet: true
+          loop: "{{ pgm_dblink_user_mappings }}"
+          loop_control:
+            label: "{{ item.local_user }} -> {{ item.server_name }}"
+          no_log: true
+      rescue:
+        - name: DBLink | Informar os mappings com credencial ausente ou inválida
+          ansible.builtin.fail:
+            msg: >-
+              Credencial de DBLink inválida em {{ pgm_env }}.
+              {% for result in ansible_failed_result.results | default([]) if result.failed | default(false) %}
+              {{ result.item.local_user }} -> {{ result.item.server_name }}
+              ({{ result.item.credential_key }}).
+              {% endfor %}
+              Verifique a credencial do Job Template, o YAML de PGM_DBLINK_CREDENTIALS
+              e os campos user e password.
 
     - name: DBLink | Validar conexões nomeadas
       ansible.builtin.assert:
@@ -92,125 +150,130 @@
       loop_control:
         label: "{{ item.name | default('?') }} -> {{ item.server_name | default('?') }}"
 
-    - name: DBLink | Configurar Foreign Servers
-      ansible.builtin.shell: |
-        set -o pipefail
+    - name: DBLink | Aplicar no destino somente na etapa de configuração
+      when: not (pgm_dblink_validate_only | default(false) | bool)
+      block:
+        - name: DBLink | Configurar Foreign Servers
+          ansible.builtin.shell: |
+            set -o pipefail
 
-        SERVER_NAME="{{ item.name }}"
-        SERVER_HOST="{{ item.environments[pgm_env | lower].host | default('') }}"
-        SERVER_PORT="{{ item.environments[pgm_env | lower].port | default('') }}"
-        SERVER_DBNAME="{{ item.environments[pgm_env | lower].dbname | default('') }}"
+            SERVER_NAME={{ item.name | quote }}
+            SERVER_HOST={{ item.environments[pgm_env | lower].host | quote }}
+            SERVER_PORT={{ item.environments[pgm_env | lower].port | string | quote }}
+            SERVER_DBNAME={{ item.environments[pgm_env | lower].dbname | quote }}
 
-        echo "" >> "{{ pgm_restore_log_file }}"
-        echo "[INFO] Configurando Foreign Server ${SERVER_NAME}" >> "{{ pgm_restore_log_file }}"
-        echo "[INFO] Ambiente: {{ pgm_env }}" >> "{{ pgm_restore_log_file }}"
-        echo "[INFO] Host: ${SERVER_HOST}" >> "{{ pgm_restore_log_file }}"
-        echo "[INFO] Port: ${SERVER_PORT}" >> "{{ pgm_restore_log_file }}"
-        echo "[INFO] DBName: ${SERVER_DBNAME}" >> "{{ pgm_restore_log_file }}"
+            echo "" >> "{{ pgm_restore_log_file }}"
+            echo "[INFO] Configurando Foreign Server ${SERVER_NAME}" >> "{{ pgm_restore_log_file }}"
+            echo "[INFO] Ambiente: {{ pgm_env }}" >> "{{ pgm_restore_log_file }}"
+            echo "[INFO] Host: ${SERVER_HOST}" >> "{{ pgm_restore_log_file }}"
+            echo "[INFO] Port: ${SERVER_PORT}" >> "{{ pgm_restore_log_file }}"
+            echo "[INFO] DBName: ${SERVER_DBNAME}" >> "{{ pgm_restore_log_file }}"
 
-        psql -X -w -v ON_ERROR_STOP=1 \
-          -v server_name="${SERVER_NAME}" \
-          -v server_host="${SERVER_HOST}" \
-          -v server_port="${SERVER_PORT}" \
-          -v server_dbname="${SERVER_DBNAME}" \
-          -h "{{ pgm_db_host | default(pgm_default_db_host) }}" \
-          -p "{{ pgm_db_port | default(pgm_default_port) }}" \
-          -U "{{ pgm_db_user | default(pgm_default_db_user) }}" \
-          -d "{{ pgm_restore_target_db }}" <<'SQL' >> "{{ pgm_restore_log_file }}" 2>&1
-        ALTER SERVER :"server_name"
-          OPTIONS (
-            SET dbname :'server_dbname',
-            SET host :'server_host',
-            SET port :'server_port'
-          );
-        SQL
+            psql -X -w -v ON_ERROR_STOP=1 \
+              -v server_name="${SERVER_NAME}" \
+              -v server_host="${SERVER_HOST}" \
+              -v server_port="${SERVER_PORT}" \
+              -v server_dbname="${SERVER_DBNAME}" \
+              -h "{{ pgm_db_host | default(pgm_default_db_host) }}" \
+              -p "{{ pgm_db_port | default(pgm_default_port) }}" \
+              -U "{{ pgm_db_user | default(pgm_default_db_user) }}" \
+              -d "{{ pgm_restore_target_db }}" <<'SQL' >> "{{ pgm_restore_log_file }}" 2>&1
+            ALTER SERVER :"server_name"
+              OPTIONS (
+                SET dbname :'server_dbname',
+                SET host :'server_host',
+                SET port :'server_port'
+              );
+            SQL
 
-        rc=$?
-        echo "[INFO] Configurar Foreign Server ${SERVER_NAME} rc=${rc}" >> "{{ pgm_restore_log_file }}"
-        exit ${rc}
-      args:
-        executable: /bin/bash
-      environment:
-        PATH: "{{ pgm_pg_bin_path }}:/usr/local/bin:/usr/bin:/bin"
-        PGPASSWORD: "{{ pgm_db_password | default('') }}"
-      loop: "{{ pgm_dblink_servers }}"
-      loop_control:
-        label: "{{ item.name }}"
-      register: _pgm_dblink_servers_exec
-      failed_when: false
-      changed_when: true
-      become: true
-      become_user: root
+            rc=$?
+            echo "[INFO] Configurar Foreign Server ${SERVER_NAME} rc=${rc}" >> "{{ pgm_restore_log_file }}"
+            exit ${rc}
+          args:
+            executable: /bin/bash
+          environment:
+            PATH: "{{ pgm_pg_bin_path }}:/usr/local/bin:/usr/bin:/bin"
+            PGPASSWORD: "{{ pgm_db_password | default('') }}"
+          loop: "{{ pgm_dblink_servers }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: _pgm_dblink_servers_exec
+          failed_when: false
+          changed_when: true
+          become: true
+          become_user: root
 
-    - name: DBLink | Registrar falha em Foreign Server
-      ansible.builtin.set_fact:
-        pgm_host_failed: true
-        pgm_host_failed_task: "Configurar Foreign Servers"
-        pgm_host_error_msg: "Falha ao configurar um ou mais Foreign Servers. Verifique {{ pgm_restore_log_file }}."
-      when:
-        - _pgm_dblink_servers_exec is defined
-        - _pgm_dblink_servers_exec.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0
+        - name: DBLink | Registrar falha em Foreign Server
+          ansible.builtin.set_fact:
+            pgm_host_failed: true
+            pgm_host_failed_task: "Configurar Foreign Servers"
+            pgm_host_error_msg: "Falha ao configurar um ou mais Foreign Servers. Verifique {{ pgm_restore_log_file }}."
+          when:
+            - _pgm_dblink_servers_exec is defined
+            - _pgm_dblink_servers_exec.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0
 
-    - name: DBLink | Configurar User Mappings
-      ansible.builtin.shell: |
-        set -o pipefail
+        - name: DBLink | Configurar User Mappings
+          ansible.builtin.shell: |
+            set -o pipefail
 
-        SERVER_NAME="{{ item.server_name }}"
-        LOCAL_USER="{{ item.local_user }}"
-        REMOTE_USER="${PGM_REMOTE_USER}"
-        REMOTE_PASSWORD="${PGM_REMOTE_PASSWORD}"
+            SERVER_NAME={{ item.server_name | quote }}
+            LOCAL_USER={{ item.local_user | quote }}
 
-        echo "[INFO] Configurando User Mapping ${LOCAL_USER} -> ${SERVER_NAME}" >> "{{ pgm_restore_log_file }}"
+            # O psql lê os dois valores do ambiente sem incluí-los nos argumentos.
+            : "${PGM_REMOTE_USER:?}" "${PGM_REMOTE_PASSWORD:?}"
+            echo "[INFO] Configurando User Mapping ${LOCAL_USER} -> ${SERVER_NAME}" >> "{{ pgm_restore_log_file }}"
 
-        psql -X -w -v ON_ERROR_STOP=1 \
-          -v server_name="${SERVER_NAME}" \
-          -v local_user="${LOCAL_USER}" \
-          -v remote_user="${REMOTE_USER}" \
-          -v remote_password="${REMOTE_PASSWORD}" \
-          -h "{{ pgm_db_host | default(pgm_default_db_host) }}" \
-          -p "{{ pgm_db_port | default(pgm_default_port) }}" \
-          -U "{{ pgm_db_user | default(pgm_default_db_user) }}" \
-          -d "{{ pgm_restore_target_db }}" <<'SQL' >> "{{ pgm_restore_log_file }}" 2>&1
-        DROP USER MAPPING IF EXISTS
-          FOR :"local_user"
-          SERVER :"server_name";
+            psql -X -w -v ON_ERROR_STOP=1 \
+              -v server_name="${SERVER_NAME}" \
+              -v local_user="${LOCAL_USER}" \
+              -h "{{ pgm_db_host | default(pgm_default_db_host) }}" \
+              -p "{{ pgm_db_port | default(pgm_default_port) }}" \
+              -U "{{ pgm_db_user | default(pgm_default_db_user) }}" \
+              -d "{{ pgm_restore_target_db }}" <<'SQL' >/dev/null 2>&1
+            \set remote_user `printf '%s' "$PGM_REMOTE_USER"`
+            \set remote_password `printf '%s' "$PGM_REMOTE_PASSWORD"`
+            BEGIN;
+            DROP USER MAPPING IF EXISTS
+              FOR :"local_user"
+              SERVER :"server_name";
 
-        CREATE USER MAPPING
-          FOR :"local_user"
-          SERVER :"server_name"
-          OPTIONS (
-            user :'remote_user',
-            password :'remote_password'
-          );
-        SQL
+            CREATE USER MAPPING
+              FOR :"local_user"
+              SERVER :"server_name"
+              OPTIONS (
+                user :'remote_user',
+                password :'remote_password'
+              );
+            COMMIT;
+            SQL
 
-        rc=$?
-        echo "[INFO] Configurar User Mapping ${LOCAL_USER} -> ${SERVER_NAME} rc=${rc}" >> "{{ pgm_restore_log_file }}"
-        exit ${rc}
-      args:
-        executable: /bin/bash
-      environment:
-        PATH: "{{ pgm_pg_bin_path }}:/usr/local/bin:/usr/bin:/bin"
-        PGPASSWORD: "{{ pgm_db_password | default('') }}"
-        PGM_REMOTE_USER: "{{ lookup('ansible.builtin.vars', item.user_var, default='') }}"
-        PGM_REMOTE_PASSWORD: "{{ lookup('ansible.builtin.vars', item.password_var, default='') }}"
-      loop: "{{ pgm_dblink_user_mappings }}"
-      loop_control:
-        label: "{{ item.local_user }} -> {{ item.server_name }}"
-      register: _pgm_dblink_mappings_exec
-      failed_when: false
-      changed_when: true
-      become: true
-      become_user: root
-      no_log: true
-      when:
-        - not (pgm_host_failed | bool)
+            rc=$?
+            echo "[INFO] Configurar User Mapping ${LOCAL_USER} -> ${SERVER_NAME} rc=${rc}" >> "{{ pgm_restore_log_file }}"
+            exit ${rc}
+          args:
+            executable: /bin/bash
+          environment:
+            PATH: "{{ pgm_pg_bin_path }}:/usr/local/bin:/usr/bin:/bin"
+            PGPASSWORD: "{{ pgm_db_password | default('') }}"
+            PGM_REMOTE_USER: "{{ _pgm_login['user'] }}"
+            PGM_REMOTE_PASSWORD: "{{ _pgm_login['password'] }}"
+          loop: "{{ pgm_dblink_user_mappings }}"
+          loop_control:
+            label: "{{ item.local_user }} -> {{ item.server_name }}"
+          register: _pgm_dblink_mappings_exec
+          failed_when: false
+          changed_when: true
+          become: true
+          become_user: root
+          no_log: true
+          when:
+            - not (pgm_host_failed | bool)
 
-    - name: DBLink | Registrar falha em User Mapping
-      ansible.builtin.set_fact:
-        pgm_host_failed: true
-        pgm_host_failed_task: "Configurar User Mappings"
-        pgm_host_error_msg: "Falha ao configurar um ou mais User Mappings. Verifique {{ pgm_restore_log_file }}."
-      when:
-        - _pgm_dblink_mappings_exec is defined
-        - _pgm_dblink_mappings_exec.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0
+        - name: DBLink | Registrar falha em User Mapping
+          ansible.builtin.set_fact:
+            pgm_host_failed: true
+            pgm_host_failed_task: "Configurar User Mappings"
+            pgm_host_error_msg: "Falha ao configurar um ou mais User Mappings. Verifique {{ pgm_restore_log_file }}."
+          when:
+            - _pgm_dblink_mappings_exec is defined
+            - _pgm_dblink_mappings_exec.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0
