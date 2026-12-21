@@ -269,17 +269,17 @@ cm:
 
               # Usuário local PostgreSQL que receberá o mapping.
               local_user: "postgres"
+              credential_key: "valemobi"
 
-              # Nome da variável injetada pela Credential com usuário remoto.
-              user_var: "dblink_user"
+              # # Nome da variável injetada pela Credential com usuário remoto.
+              # user_var: "dblink_user"
 
-              # Nome da variável injetada pela Credential com senha remota.
-              password_var: "dblink_password"
+              # # Nome da variável injetada pela Credential com senha remota.
+              # password_var: "dblink_password"
 
             - server_name: "remote_core_lab"
               local_user: "postgres"
-              user_var: "dblink_user"
-              password_var: "dblink_password"
+              credential_key: "core_tu"
 
           # Conexões dblink nomeadas.
           # Só são necessárias para SQL que utiliza dblink('nome', ...).
