@@ -20,3 +20,6 @@ PRD:
     }
   }
 }
+
+
+PRD: {pg_cpu_postmaster: {url: "https://seu-endpoint/post/", token: "SEU_TOKEN"}}
