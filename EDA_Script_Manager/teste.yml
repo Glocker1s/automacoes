@@ -1,0 +1,6 @@
+- name: Diagnosticar injeção da credencial
+  ansible.builtin.debug:
+    msg:
+      - "Credencial recebida: {{ lookup('env', 'SM_EVENT_STREAMS') | trim | length > 0 }}"
+      - "Ambiente: {{ sm_env }}"
+      - "Monitor: {{ sm_monitor }}"
