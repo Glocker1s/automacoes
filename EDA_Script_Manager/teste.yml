@@ -55,3 +55,15 @@ extra_vars:
   PGM_DBLINK_CREDENTIALS: '{{ dblink_credentials }}'
 
 _pgm_catalog: "{{ PGM_DBLINK_CREDENTIALS | ansible.builtin.from_yaml }}"
+
+{
+  "pg_cpu_dashboard": {
+    "schema_version": 1,
+    "job_id": 8859,
+    "hostname": "AG-MZ-FL-BD-03B",
+    "instance": "valemobi_master",
+    "cpu_percent": 94.0,
+    "timestamp": "2026-12-23 15:30:00",
+    "status": "ALERT"
+  }
+}
