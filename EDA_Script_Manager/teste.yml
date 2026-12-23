@@ -4,3 +4,9 @@
       - "Credencial recebida: {{ lookup('env', 'SM_EVENT_STREAMS') | trim | length > 0 }}"
       - "Ambiente: {{ sm_env }}"
       - "Monitor: {{ sm_monitor }}"
+
+
+PRD:
+  pg_cpu_postmaster:
+    url: "https://seu-endpoint/post/"
+    token: "SEU_TOKEN"
