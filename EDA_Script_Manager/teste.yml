@@ -42,3 +42,10 @@ sudo cat /var/lib/pg_cpu_watch/cpu_watch.state
 sudo wc -l /var/log/pg_postmaster_cpu/postmaster_prod_03a.log
 
 sudo tail -f /var/log/sm_pg_cpu_postmaster.log
+
+extra_vars:
+  sm_event_streams_yaml: '{{ event_streams }}'
+
+  streams: "{{ lookup('ansible.builtin.env', 'SM_EVENT_STREAMS') | ansible.builtin.from_yaml }}"
+
+  streams: "{{ sm_event_streams_yaml | ansible.builtin.from_yaml }}"
