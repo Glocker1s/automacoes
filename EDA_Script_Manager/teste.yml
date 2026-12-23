@@ -49,3 +49,9 @@ extra_vars:
   streams: "{{ lookup('ansible.builtin.env', 'SM_EVENT_STREAMS') | ansible.builtin.from_yaml }}"
 
   streams: "{{ sm_event_streams_yaml | ansible.builtin.from_yaml }}"
+
+
+extra_vars:
+  PGM_DBLINK_CREDENTIALS: '{{ dblink_credentials }}'
+
+_pgm_catalog: "{{ PGM_DBLINK_CREDENTIALS | ansible.builtin.from_yaml }}"
