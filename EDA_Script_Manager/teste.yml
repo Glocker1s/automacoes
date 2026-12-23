@@ -23,3 +23,22 @@ PRD:
 
 
 PRD: {pg_cpu_postmaster: {url: "https://seu-endpoint/post/", token: "SEU_TOKEN"}}
+
+sudo ls -l /usr/local/sbin/cpu_watch.sh
+sudo ls -la /etc/pg_cpu_watch/
+sudo ls -la /var/lib/pg_cpu_watch/
+sudo ls -l /etc/cron.d/sm_pg_cpu_postmaster
+sudo ls -l /etc/logrotate.d/sm_pg_cpu_postmaster
+sudo ls -l /var/log/sm_pg_cpu_postmaster.log
+
+sudo grep -v '^EDA_TOKEN=' /etc/pg_cpu_watch/cpu_watch.env
+
+sudo cat /etc/cron.d/sm_pg_cpu_postmaster
+sudo cat /etc/logrotate.d/sm_pg_cpu_postmaster
+sudo systemctl is-active crond
+sudo systemctl is-enabled crond
+
+sudo cat /var/lib/pg_cpu_watch/cpu_watch.state
+sudo wc -l /var/log/pg_postmaster_cpu/postmaster_prod_03a.log
+
+sudo tail -f /var/log/sm_pg_cpu_postmaster.log
