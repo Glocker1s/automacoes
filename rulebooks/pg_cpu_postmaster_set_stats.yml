@@ -1,0 +1,133 @@
+---
+- name: PostgreSQL CPU Postmaster - Consolidated Email Report
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Validar informacoes recebidas do EDA
+      ansible.builtin.assert:
+        that:
+          - hostname is defined
+          - hostname | string | length > 0
+          - instance is defined
+          - instance | string | length > 0
+          - cpu is defined
+          - (cpu | float) > 80
+          - timestamp is defined
+          - timestamp | string | length > 0
+        fail_msg: "Payload de alerta CPU invalido ou incompleto"
+    - name: Normalizar informacoes recebidas do EDA
+      ansible.builtin.set_fact:
+        _host: "{{ hostname | default('N/A', true) }}"
+        _instance: "{{ instance | default('N/A', true) }}"
+        _cpu: "{{ cpu | default(0) | float }}"
+        _ts: "{{ timestamp | default('N/A', true) }}"
+    - name: Montar email HTML consolidado
+      ansible.builtin.set_fact:
+        send_mail_body: |
+          <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;background-color:#f3f5f8;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+            <tr>
+              <td align="center" style="padding:28px 12px;">
+                <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="640" style="width:100%;max-width:640px;border-collapse:collapse;background-color:#ffffff;border:1px solid #e5e7eb;">
+                  <tr><td style="height:5px;background-color:#b91c1c;font-size:1px;line-height:1px;">&nbsp;</td></tr>
+                  <tr>
+                    <td style="padding:28px 30px 14px 30px;">
+                      <div style="font-size:11px;font-weight:bold;letter-spacing:1.4px;color:#64748b;">POSTGRESQL / POSTMASTER CPU MONITOR</div>
+                      <h1 style="margin:11px 0 10px 0;font-size:23px;line-height:30px;color:#991b1b;">Uso de CPU acima do limite</h1>
+                      <p style="margin:0;font-size:14px;line-height:22px;color:#475569;">Foi identificada leitura de CPU do postmaster acima do limite definido. Confira o resumo abaixo.</p>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:8px 30px 20px 30px;">
+                      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;">
+                        <tr>
+                          <td width="40%" valign="top" style="padding:16px;border:1px solid #fecaca;background-color:#fef2f2;">
+                            <div style="font-size:11px;font-weight:bold;color:#991b1b;letter-spacing:0.6px;">CPU DETECTADA</div>
+                            <div style="font-size:32px;font-weight:bold;line-height:42px;color:#991b1b;">{{ _cpu }}%</div>
+                          </td>
+                          <td width="3%">&nbsp;</td>
+                          <td width="57%" valign="top" style="padding:16px;border:1px solid #e2e8f0;background-color:#f8fafc;">
+                            <div style="font-size:11px;font-weight:bold;color:#64748b;letter-spacing:0.6px;">SERVIDOR MONITORADO</div>
+                            <div style="font-size:17px;font-weight:bold;line-height:32px;color:#0f172a;word-break:break-word;">{{ _host | e }}</div>
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:0 30px 20px 30px;">
+                      <h2 style="margin:0 0 10px 0;font-size:15px;color:#0f172a;">Detalhes do alerta</h2>
+                      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;font-size:13px;">
+                        <tr>
+                          <td width="38%" style="padding:10px 12px;background-color:#f8fafc;border:1px solid #e2e8f0;color:#64748b;">Instancia</td>
+                          <td style="padding:10px 12px;border:1px solid #e2e8f0;color:#0f172a;">{{ _instance | e }}</td>
+                        </tr>
+                        <tr>
+                          <td style="padding:10px 12px;background-color:#f8fafc;border:1px solid #e2e8f0;color:#64748b;">Horario da leitura no log</td>
+                          <td style="padding:10px 12px;border:1px solid #e2e8f0;color:#0f172a;">{{ _ts | replace('T', ' ') | e }}</td>
+                        </tr>
+                        <tr>
+                          <td style="padding:10px 12px;background-color:#f8fafc;border:1px solid #e2e8f0;color:#64748b;">Tipo de ocorrencia</td>
+                          <td style="padding:10px 12px;border:1px solid #e2e8f0;color:#0f172a;">CPU do postmaster acima do limite</td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:0 30px 26px 30px;">
+                      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;background-color:#fff7ed;border-left:3px solid #f59e0b;">
+                        <tr>
+                          <td style="padding:12px 14px;font-size:12px;line-height:19px;color:#92400e;">
+                            <strong>Atencao:</strong> este alerta representa uma leitura de CPU registrada no log. Alertas repetidos para a mesma instancia sao agrupados por um intervalo de tempo, entao a CPU pode ter permanecido alta alem deste horario.
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:16px 30px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;line-height:17px;color:#64748b;">
+                      Alerta automatico gerado pelo PostgreSQL Postmaster CPU Monitor por meio do Ansible Automation Platform.
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+    - name: Publicar variaveis para o Job Template de email
+      ansible.builtin.set_stats:
+        data:
+          send_mail_subject: "[ALERTA] PostgreSQL CPU | {{ _host }} | {{ _instance }} | {{ _cpu }}%"
+          send_mail_body: "{{ send_mail_body }}"
+          send_mail_attachments: []
+          send_mail_cifs: "{{ send_mail_cifs | default(false) }}"
+          send_mail_cifs_path: "{{ send_mail_cifs_path | default('') }}"
+          send_mail_cifs_address: "{{ send_mail_cifs_address | default({}) }}"
+          cifs_workgroup: "{{ cifs_workgroup | default('agorasenior.corp') }}"
+    - name: Publicar dados do Postmaster para o Grafana
+      block:
+        - name: Publicar artifacts do dashboard
+          ansible.builtin.set_stats:
+            data:
+              pg_cpu_dashboard:
+                schema_version: 1
+                job_id: "{{ awx_job_id | int }}"
+                hostname: "{{ _host }}"
+                instance: "{{ _instance }}"
+                cpu_percent: "{{ _cpu | float }}"
+                timestamp: "{{ _ts }}"
+                status: "ALERT"
+            per_host: false
+            aggregate: false
+
+      rescue:
+        - name: Informar falha na publicação do dashboard
+          ansible.builtin.debug:
+            msg: "Não foi possível publicar os dados do dashboard."
+    # Falha proposital neste MESMO Job Template, depois de publicar os dados do e-mail.
+    # Configure no Workflow: este no -- On Failure --> Job Template de e-mail.
+    # OBS: confirmar em HML que set_stats de um job FAILED chega ao job seguinte.
+    - name: Falhar o job para registro no Grafana
+      ansible.builtin.fail:
+        msg: >-
+          PG_CPU_THRESHOLD_EXCEEDED | FALHA INTENCIONAL PARA GRAFANA |
+          CPU do postmaster acima do limite em {{ _instance }} ({{ _host }}): {{ _cpu }}%
+      when: forcar_falha_job | default(true) | bool
